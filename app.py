@@ -19,11 +19,15 @@ from getpass import getpass
 import pyotp
 from flask import Response, Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 DATA = Path(os.environ.get("OT_DATA", "/data"))
 FILES = Path(os.environ.get("OT_FILES", "/files"))
 DB = DATA / "opentransfer.db"
 MAX_BYTES = int(os.environ.get("OT_MAX_UPLOAD_MB", "1024")) * 1024**2
+SESSION_HOURS = max(1,min(168,int(os.environ.get("OT_SESSION_HOURS","8"))))
+TRASH_DAYS = max(1,min(3650,int(os.environ.get("OT_TRASH_DAYS","30"))))
+APP_VERSION = Path(__file__).with_name("VERSION").read_text().strip()
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ["OT_SECRET"],
@@ -31,8 +35,13 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("OT_SECURE_COOKIE", "0") == "1",
-    PERMANENT_SESSION_LIFETIME=28800,
+    PERMANENT_SESSION_LIFETIME=SESSION_HOURS*3600,
 )
+trusted=[x.strip() for x in os.environ.get("OT_TRUSTED_HOSTS","").split(",") if x.strip()]
+if trusted:
+    app.config["TRUSTED_HOSTS"]=trusted
+if os.environ.get("OT_TRUST_PROXY","0")=="1":
+    app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1,x_host=1,x_port=1)
 if len(app.secret_key) < 32:
     raise RuntimeError("OT_SECRET must contain at least 32 characters")
 
@@ -95,6 +104,11 @@ CREATE TABLE IF NOT EXISTS requests (
  password TEXT
 );
 CREATE INDEX IF NOT EXISTS direct_grants_user_idx ON direct_grants(user_id);
+CREATE TABLE IF NOT EXISTS recovery_codes (
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ code_hash TEXT NOT NULL, created INTEGER NOT NULL,
+ PRIMARY KEY(user_id,code_hash)
+);
 CREATE TABLE IF NOT EXISTS attempts (
  scope TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
  PRIMARY KEY(scope,bucket)
@@ -142,9 +156,9 @@ def audit(action, detail="", actor=None):
                  (actor or (g.user["username"] if g.get("user") else "anonymous"),
                   action, detail, int(time.time())))
 
-def rate(scope, limit):
+def rate(scope, limit, identity=None):
     bucket = int(time.time()) // 300
-    key = scope + ":" + (request.remote_addr or "unknown")
+    key = scope + ":" + (identity if identity is not None else (request.remote_addr or "unknown"))
     with tx() as conn:
         conn.execute("DELETE FROM attempts WHERE bucket < ?", (bucket-2,))
         conn.execute("INSERT INTO attempts VALUES(?,?,1) ON CONFLICT(scope,bucket) DO UPDATE SET count=count+1", (key,bucket))
@@ -159,11 +173,12 @@ def csrf():
 
 @app.context_processor
 def common():
-    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt}
+    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt, "version": APP_VERSION}
 
 @app.before_request
 def guard():
     g.user = None
+    g.request_id = secrets.token_hex(8)
     if request.endpoint in ("health", "ready", "static"):
         return
     if session.get("sid"):
@@ -189,10 +204,14 @@ def headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    response.headers["X-Request-ID"] = g.get("request_id","")
     response.headers["Cache-Control"] = "no-store"
     if app.config["SESSION_COOKIE_SECURE"]:
-        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 def fmt(ts):
@@ -239,6 +258,20 @@ def folder_valid(folder):
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
+def recovery_hash(uid, code):
+    normalized=re.sub(r"[^a-fA-F0-9]","",code).lower()
+    return hmac.new(app.secret_key.encode(),f"{uid}:{normalized}".encode(),hashlib.sha256).hexdigest()
+
+def new_recovery_codes(conn, uid):
+    codes=[]
+    conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(uid,))
+    for _ in range(8):
+        raw=secrets.token_hex(10)
+        code="-".join(raw[i:i+5] for i in range(0,20,5))
+        codes.append(code)
+        conn.execute("INSERT INTO recovery_codes VALUES(?,?,?)",(uid,recovery_hash(uid,code),int(time.time())))
+    return codes
+
 def revoke_current():
     if session.get("sid"):
         db().execute("DELETE FROM sessions WHERE token_hash=?",(digest(session["sid"]),))
@@ -251,7 +284,7 @@ def login_user(row):
     session["sid"] = sid
     with tx() as conn:
         conn.execute("DELETE FROM sessions WHERE expires<=?",(int(time.time()),))
-        conn.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(sid),row["id"],int(time.time())+28800,row["version"]))
+        conn.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(sid),row["id"],int(time.time())+SESSION_HOURS*3600,row["version"]))
         audit("login", actor=row["username"])
     csrf()
     return redirect(url_for("home"))
@@ -268,7 +301,15 @@ def totp_step(secret, code):
 
 @app.get("/healthz")
 def health():
-    return {"status":"ok"}
+    return {"status":"ok","version":APP_VERSION}
+
+@app.get("/robots.txt")
+def robots():
+    return Response("User-agent: *\nDisallow: /\n",mimetype="text/plain")
+
+@app.get("/.well-known/security.txt")
+def security_txt():
+    return Response("Contact: https://github.com/DavidMartinez-cirvianum/opentransfer/security/advisories/new\nPolicy: https://github.com/DavidMartinez-cirvianum/opentransfer/blob/main/SECURITY.md\n",mimetype="text/plain")
 
 @app.get("/readyz")
 def ready():
@@ -283,6 +324,7 @@ def login():
         return render_template("page.html", page="login")
     rate("login", 15)
     name = request.form.get("username","").strip().lower()
+    rate("login_user",8,digest(name)[:24] if name else "empty")
     password = request.form.get("password","")
     row = db().execute("SELECT * FROM users WHERE username=? AND enabled=1", (name,)).fetchone()
     if not row or len(password)>256 or not check_password_hash(row["password"],password):
@@ -310,11 +352,18 @@ def mfa_login():
         row = conn.execute("SELECT * FROM users WHERE id=? AND version=? AND enabled=1", pending[:2]).fetchone()
         if not row or not row["totp"]:
             abort(403)
-        step = totp_step(row["totp"], request.form.get("code",""))
-        if step is None or step <= row["last_totp"]:
-            flash("Código inválido o ya utilizado.")
-            return redirect(url_for("mfa_login"))
-        conn.execute("UPDATE users SET last_totp=? WHERE id=?", (step,row["id"]))
+        code=request.form.get("code","").strip()
+        step = totp_step(row["totp"], code)
+        if step is not None and step > row["last_totp"]:
+            conn.execute("UPDATE users SET last_totp=? WHERE id=?", (step,row["id"]))
+        else:
+            code_hash=recovery_hash(row["id"],code)
+            recovery=conn.execute("SELECT 1 FROM recovery_codes WHERE user_id=? AND code_hash=?",(row["id"],code_hash)).fetchone()
+            if not recovery:
+                flash("Código inválido o ya utilizado.")
+                return redirect(url_for("mfa_login"))
+            conn.execute("DELETE FROM recovery_codes WHERE user_id=? AND code_hash=?",(row["id"],code_hash))
+            conn.execute("INSERT INTO audit(actor,action,detail,at) VALUES(?,?,?,?)",(row["username"],"mfa_recovery_used","",int(time.time())))
     return login_user(row)
 
 @app.post("/logout")
@@ -738,14 +787,30 @@ def account():
             step = totp_step(secret,request.form.get("code","")) if secret else None
             if g.user["totp"] or step is None:
                 abort(400,"Código inválido")
-            db().execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=?", (secret,step,g.user["id"]))
+            with tx() as conn:
+                conn.execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=?", (secret,step,g.user["id"]))
+                codes=new_recovery_codes(conn,g.user["id"])
+                audit("mfa_enabled")
             session.clear()
-            return redirect(url_for("login"))
+            g.user=None
+            return render_template("page.html",page="mfa_recovery",codes=codes)
+        elif action == "mfa_recovery":
+            step=totp_step(g.user["totp"],request.form.get("code","")) if g.user["totp"] else None
+            if step is None or step <= g.user["last_totp"]:
+                abort(403,"Código TOTP inválido o reutilizado")
+            with tx() as conn:
+                conn.execute("UPDATE users SET last_totp=? WHERE id=?",(step,g.user["id"]))
+                codes=new_recovery_codes(conn,g.user["id"])
+                audit("mfa_recovery_regenerated")
+            return render_template("page.html",page="mfa_recovery",codes=codes)
         elif action == "mfa_disable":
             step = totp_step(g.user["totp"],request.form.get("code","")) if g.user["totp"] else None
             if step is None or step <= g.user["last_totp"]:
                 abort(403,"Código inválido o reutilizado")
-            db().execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(g.user["id"],))
+            with tx() as conn:
+                conn.execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(g.user["id"],))
+                conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(g.user["id"],))
+                audit("mfa_disabled")
             session.clear()
             return redirect(url_for("login"))
         else:
@@ -777,6 +842,8 @@ def admin():
                     if action == "toggle":
                         if uid == g.user["id"]:
                             abort(400,"No puedes desactivar tu propia cuenta")
+                        if row["role"]=="admin" and row["enabled"] and conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0] <= 1:
+                            abort(409,"Debe existir al menos un administrador activo")
                         conn.execute("UPDATE users SET enabled=1-enabled,version=version+1 WHERE id=?",(uid,))
                     elif action == "reset":
                         if uid == g.user["id"]:
@@ -785,6 +852,7 @@ def admin():
                         if not password_valid(pw):
                             abort(400,"Contraseña inválida")
                         conn.execute("UPDATE users SET password=?,totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(generate_password_hash(pw),uid))
+                        conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(uid,))
                     else:
                         conn.execute("UPDATE users SET quota=? WHERE id=?",(integer(request.form.get("quota"),1,1048576)*1024**2,uid))
                     audit(action,row["username"])
@@ -829,10 +897,55 @@ def admin():
 def error(exc):
     return render_template("page.html",page="error",error=exc),exc.code
 
+@app.errorhandler(500)
+def server_error(exc):
+    app.logger.exception("Unhandled server error request_id=%s",g.get("request_id","unknown"))
+    safe=type("SafeError",(),{"code":500,"description":"Error interno. Identificador: "+g.get("request_id","unknown")})()
+    return render_template("page.html",page="error",error=safe),500
+
+def maintenance():
+    now=int(time.time())
+    cutoff=now-TRASH_DAYS*86400
+    conn=connect()
+    doomed=[]
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        doomed=[r[0] for r in conn.execute("SELECT file_id FROM trash WHERE deleted<?",(cutoff,))]
+        for fid in doomed:
+            conn.execute("DELETE FROM files WHERE id=?",(fid,))
+        conn.execute("DELETE FROM sessions WHERE expires<=?",(now,))
+        conn.execute("DELETE FROM links WHERE expires<=?",(now,))
+        conn.execute("DELETE FROM requests WHERE expires<=?",(now,))
+        conn.execute("DELETE FROM attempts WHERE bucket<?",(now//300-2,))
+        conn.execute("INSERT INTO audit(actor,action,detail,at) VALUES('system','maintenance',?,?)",(f"purged={len(doomed)}",now))
+    for fid in doomed:
+        (FILES/fid).unlink(missing_ok=True)
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    conn.execute("PRAGMA optimize")
+    print(f"Maintenance complete. Purged {len(doomed)} file(s).")
+
+def doctor():
+    conn=connect()
+    check=conn.execute("PRAGMA quick_check").fetchone()[0]
+    expected={r[0] for r in conn.execute("SELECT id FROM files")}
+    actual={p.name for p in FILES.iterdir() if p.is_file()}
+    missing=expected-actual
+    admins=conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]
+    free=shutil.disk_usage(FILES).free
+    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} active_admins={admins} free_bytes={free}")
+    if check!="ok" or missing or admins<1 or free<16*1024**2:
+        raise SystemExit(2)
+
 def cli():
     init_db()
-    if len(sys.argv)!=2 or sys.argv[1] not in ("init","reset-admin"):
-        raise SystemExit("Usage: python app.py init | reset-admin")
+    if len(sys.argv)!=2 or sys.argv[1] not in ("init","reset-admin","maintain","doctor"):
+        raise SystemExit("Usage: python app.py init | reset-admin | maintain | doctor")
+    if sys.argv[1]=="maintain":
+        maintenance()
+        return
+    if sys.argv[1]=="doctor":
+        doctor()
+        return
     name=input("Usuario administrador: ").strip().lower()
     pw=getpass("Contraseña (mínimo 12 caracteres): ")
     if not username_valid(name) or not password_valid(pw) or pw!=getpass("Repite contraseña: "):
@@ -846,6 +959,9 @@ def cli():
             conn.execute("INSERT INTO users(username,password,role) VALUES(?,?,'admin')",(name,generate_password_hash(pw)))
         else:
             cur=conn.execute("UPDATE users SET password=?,totp=NULL,last_totp=-1,enabled=1,version=version+1 WHERE username=? AND role='admin'",(generate_password_hash(pw),name))
+            if cur.rowcount:
+                uid=conn.execute("SELECT id FROM users WHERE username=?",(name,)).fetchone()[0]
+                conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(uid,))
             if not cur.rowcount:
                 raise SystemExit("Administrador no encontrado")
     print("Administrador preparado.")

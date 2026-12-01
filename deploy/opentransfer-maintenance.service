@@ -1,0 +1,9 @@
+[Unit]
+Description=OpenTransfer maintenance
+After=opentransfer.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/opentransfer-admin maintain
+Nice=10
+IOSchedulingClass=idle

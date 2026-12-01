@@ -10,7 +10,7 @@ Group=opentransfer
 WorkingDirectory=/opt/opentransfer/current
 EnvironmentFile=/etc/opentransfer/instance.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/opentransfer/current/venv/bin/gunicorn --bind ${OT_BIND}:${OT_PORT} --workers 2 --threads 4 --timeout 600 app:app
+ExecStart=/opt/opentransfer/current/venv/bin/gunicorn --bind ${OT_BIND}:${OT_PORT} --workers ${OT_WORKERS} --threads 4 --timeout 600 --graceful-timeout 30 --max-requests 2000 --max-requests-jitter 200 app:app
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
@@ -24,6 +24,13 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+LimitNOFILE=65536
+TasksMax=256
 CapabilityBoundingSet=
 AmbientCapabilities=
 

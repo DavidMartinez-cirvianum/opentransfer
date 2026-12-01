@@ -23,4 +23,9 @@ else
   rm -f "$tmp"
   exit 1
 fi
-echo "Copia: $target (contiene secretos; protege su acceso)."
+keep="${OT_BACKUP_KEEP:-7}"
+if [[ "$keep" =~ ^[0-9]+$ && "$keep" -gt 0 ]]; then
+  mapfile -t old < <(find /var/backups/opentransfer -maxdepth 1 -type f -name 'opentransfer-*.tar.gz' -printf '%T@ %p\n' | sort -nr | awk 'NR>'"$keep"'{print $2}')
+  (("${#old[@]}")) && rm -f -- "${old[@]}"
+fi
+echo "Copia: $target (contiene secretos; protege su acceso y copia una versión fuera del servidor)."

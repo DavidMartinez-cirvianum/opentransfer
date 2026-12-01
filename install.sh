@@ -25,7 +25,7 @@ apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv ca-certificates curl openssl
 python3 - "$BIND" "$PORT" <<'PY'
 import ipaddress,sys
-assert sys.version_info >= (3,9), "Se necesita Python 3.9 o posterior"
+assert sys.version_info >= (3,10), "Se necesita Python 3.10 o posterior"
 ipaddress.IPv4Address(sys.argv[1])
 assert 1024 <= int(sys.argv[2]) <= 65535, "Puerto entre 1024 y 65535"
 PY
@@ -40,6 +40,13 @@ if [[ ! -f "$CONFIG" ]]; then
 else
   echo "Conservando configuración existente; edita $CONFIG para cambiar IP o puerto."
 fi
+ensure_config() { grep -q "^$1=" "$CONFIG" || printf '%s=%s\n' "$1" "$2" >> "$CONFIG"; }
+ensure_config OT_SESSION_HOURS 8
+ensure_config OT_TRASH_DAYS 30
+ensure_config OT_TRUST_PROXY 0
+ensure_config OT_TRUSTED_HOSTS ""
+ensure_config OT_BACKUP_KEEP 7
+ensure_config OT_WORKERS 2
 chown root:root "$CONFIG"
 chmod 600 "$CONFIG"
 set -a
@@ -75,7 +82,10 @@ if [[ -n "$OLD" ]]; then
   echo "Actualizando código; se conservan los datos. Realiza una copia previa."
 fi
 install -m 0644 deploy/opentransfer.service /etc/systemd/system/opentransfer.service
+install -m 0644 deploy/opentransfer-maintenance.service /etc/systemd/system/opentransfer-maintenance.service
+install -m 0644 deploy/opentransfer-maintenance.timer /etc/systemd/system/opentransfer-maintenance.timer
 install -m 0755 deploy/opentransfer-admin /usr/local/sbin/opentransfer-admin
+install -m 0755 setup-https.sh /usr/local/sbin/opentransfer-setup-https
 switch_release() {
   ln -s "$1" "$ROOT/current.next"
   mv -Tf "$ROOT/current.next" "$ROOT/current"
@@ -83,6 +93,7 @@ switch_release() {
 rm -f "$ROOT/current.next"
 switch_release "$RELEASE"
 systemctl daemon-reload
+systemctl enable --now opentransfer-maintenance.timer
 ok=0
 if systemctl enable opentransfer.service && systemctl restart opentransfer.service; then
   for ((i=0;i<30;i++)); do
@@ -102,7 +113,9 @@ if [[ "$ok" != 1 ]]; then
   exit 1
 fi
 echo "OpenTransfer $VERSION activo en http://$CHECK_IP:$OT_PORT"
+/usr/local/sbin/opentransfer-admin doctor
 echo "Servicio: systemctl status opentransfer | Configuración: $CONFIG"
+echo "HTTPS: sudo opentransfer-setup-https archivos.tudominio.com admin@tudominio.com"
 if [[ "$OT_BIND" != 127.0.0.1 && "$OT_SECURE_COOKIE" != 1 ]]; then
   echo "AVISO: HTTP sin cifrado. Usa una red de confianza para pruebas; configura HTTPS antes de producción."
 fi

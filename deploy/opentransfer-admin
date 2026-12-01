@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$(id -u)" == 0 ]] || { echo "Ejecuta con sudo."; exit 1; }
-[[ "$#" == 1 && "$1" == reset-admin ]] || { echo "Uso: sudo opentransfer-admin reset-admin"; exit 1; }
+[[ "$#" == 1 && "$1" =~ ^(reset-admin|maintain|doctor)$ ]] || { echo "Uso: sudo opentransfer-admin reset-admin|maintain|doctor"; exit 1; }
 set -a
 source /etc/opentransfer/instance.env
 set +a
-exec runuser -u opentransfer -- /opt/opentransfer/current/venv/bin/python /opt/opentransfer/current/app.py reset-admin
+exec runuser -u opentransfer -- /opt/opentransfer/current/venv/bin/python /opt/opentransfer/current/app.py "$1"

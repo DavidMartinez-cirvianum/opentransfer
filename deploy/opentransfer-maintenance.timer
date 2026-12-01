@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily OpenTransfer maintenance
+
+[Timer]
+OnCalendar=*-*-* 03:10:00
+RandomizedDelaySec=45m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

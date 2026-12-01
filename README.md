@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.4.0: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.5.0 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -51,6 +51,17 @@ Si prefieres Docker Compose, ejecuta `sudo bash install-docker.sh`. Para actuali
 - SQLite en disco local y archivos en almacenamiento local o NAS montado (configura OT_FILES en la instalación nativa, u OT_STORAGE y UID 10001 en Docker). No uses SQLite sobre NAS.
 - Copia offline local: `sudo bash backup.sh`. Verifica la restauración en una instalación aislada antes de confiar en una copia.
 
+## Launch Candidate 0.5.0
+
+Esta versión incorpora recuperación de MFA, mantenimiento automático, diagnóstico operativo, hardening HTTP/systemd, HTTPS asistido con Nginx + Certbot y controles CI de dependencias/código. Consulta [docs/LAUNCH_CHECKLIST.md](docs/LAUNCH_CHECKLIST.md) antes de aceptar datos de clientes y [docs/OPERATIONS.md](docs/OPERATIONS.md) para operación diaria.
+
+```bash
+sudo opentransfer-admin doctor
+sudo opentransfer-setup-https files.example.com admin@example.com
+```
+
+OpenTransfer aplica controles inspirados en las áreas de autenticación, sesión, autorización y manejo de archivos de OWASP ASVS 5.0, pero **no declara certificación ASVS ni seguridad empresarial auditada**.
+
 ## Novedades 0.4.0
 
 - Solicitudes de archivos a usuarios externos, con contraseña opcional, caducidad, límite acumulado de bytes y revocación. Los archivos entran en la cuota del propietario.
@@ -89,3 +100,7 @@ python -m unittest discover -s tests -v
 ```
 
 La suite usa una base y archivos temporales. No sustituye una auditoría de seguridad ni una prueba de despliegue. Antes de usar datos reales, ejecuta las pruebas y verifica backup/restauración, proxy y límites.
+
+## Estado de lanzamiento
+
+El repositorio incluye `SECURITY.md`, `CHANGELOG.md`, una guía operativa y un checklist de lanzamiento. Antes de vender el producto debes completar los puntos externos del checklist: dominio/HTTPS, backups off-host probados, monitorización, revisión de seguridad independiente, licencia comercial/open-source y revisión legal aplicable.

@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("requests","folders","direct_grants","links","grants","members","files","groups","users","audit","attempts"):
+            for table in ("recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -97,6 +97,33 @@ class Tests(unittest.TestCase):
         self.assertNotIn(b"no.txt",alice.get("/").data)
         self.assertEqual(self.post(alice,"/requests",{"action":"revoke","token":token},"/requests").status_code,302)
         self.assertEqual(self.c.get(path).status_code,404)
+
+    def test_security_headers_and_health_version(self):
+        r=self.c.get("/healthz")
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(r.json["version"],"0.5.0")
+        login=self.c.get("/login")
+        self.assertIn("Content-Security-Policy",login.headers)
+        self.assertEqual(login.headers["X-Frame-Options"],"DENY")
+        self.assertIn("X-Request-ID",login.headers)
+        self.assertEqual(self.c.get("/robots.txt").status_code,200)
+        self.assertEqual(self.c.get("/.well-known/security.txt").status_code,200)
+
+    def test_recovery_code_is_one_time(self):
+        import pyotp
+        with connect() as db:
+            uid=db.execute("SELECT id FROM users WHERE username='alice'").fetchone()[0]
+            secret=pyotp.random_base32()
+            db.execute("UPDATE users SET totp=? WHERE id=?",(secret,uid))
+            from app import recovery_hash
+            db.execute("INSERT INTO recovery_codes VALUES(?,?,?)",(uid,recovery_hash(uid,"abcde-f0123-45678-9abcd"),0))
+        c=app.test_client()
+        self.assertEqual(c.post("/login",data={"username":"alice","password":"test-password-123","csrf":self.csrf(c)}).status_code,302)
+        self.assertEqual(c.post("/mfa-login",data={"code":"abcde-f0123-45678-9abcd","csrf":self.csrf(c,"/mfa-login")}).status_code,302)
+        c2=app.test_client()
+        self.assertEqual(c2.post("/login",data={"username":"alice","password":"test-password-123","csrf":self.csrf(c2)}).status_code,302)
+        self.assertEqual(c2.post("/mfa-login",data={"code":"abcde-f0123-45678-9abcd","csrf":self.csrf(c2,"/mfa-login")}).status_code,302)
+        self.assertIn(b"C\xc3\xb3digo inv\xc3\xa1lido",c2.get("/mfa-login").data)
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
