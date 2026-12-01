@@ -35,6 +35,34 @@ class Tests(unittest.TestCase):
         self.assertEqual(res.status_code,302)
         with connect() as db:
             return db.execute("SELECT id FROM files").fetchone()[0]
+    def test_trash_favorite_sessions(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        fid=self.upload(alice)
+        path="/files/"+fid
+        self.assertEqual(self.post(alice,path+"/favorite",{}).status_code,302)
+        self.assertIn(b"hello.txt",alice.get("/?view=favorites").data)
+        self.assertEqual(self.post(alice,path,{"action":"trash"},path).status_code,302)
+        self.assertEqual(alice.get(path+"/download").status_code,404)
+        self.assertEqual(self.post(bob,"/trash",{"action":"restore","fid":fid}).status_code,403)
+        self.assertEqual(self.post(alice,"/trash",{"action":"restore","fid":fid},"/trash").status_code,302)
+        self.assertEqual(alice.get(path+"/download").data,b"hello world")
+        cookie=alice.get_cookie("session").value
+        self.assertEqual(self.post(alice,"/logout",{}).status_code,302)
+        replay=app.test_client()
+        replay.set_cookie("session",cookie)
+        self.assertEqual(replay.get(path+"/download").status_code,401)
+
+    def test_multi_upload_and_audit(self):
+        alice=self.login("alice")
+        res=self.post(alice,"/upload",{"file":[(io.BytesIO(b"a"),"a.txt"),(io.BytesIO(b"b"),"b.txt")]})
+        self.assertEqual(res.status_code,302)
+        self.assertIn(b"a.txt",alice.get("/").data)
+        self.assertIn(b"b.txt",alice.get("/").data)
+        self.assertEqual(alice.get("/admin/audit.csv").status_code,403)
+        admin=self.login("admin")
+        self.assertIn(b"upload",admin.get("/admin/audit.csv").data)
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)

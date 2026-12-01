@@ -5,13 +5,17 @@ import time
 import secrets
 import sqlite3
 import hmac
+import hashlib
+import csv
+import io
+import shutil
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from getpass import getpass
 
 import pyotp
-from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+from flask import Response, Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 
 DATA = Path(os.environ.get("OT_DATA", "/data"))
@@ -59,6 +63,20 @@ CREATE TABLE IF NOT EXISTS audit (
  id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
  detail TEXT NOT NULL, at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+ token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ expires INTEGER NOT NULL, version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS favorites (
+ user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+ file_id TEXT REFERENCES files(id) ON DELETE CASCADE, PRIMARY KEY(user_id,file_id)
+);
+CREATE TABLE IF NOT EXISTS trash (
+ file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, deleted INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS files_owner_idx ON files(owner);
+CREATE INDEX IF NOT EXISTS links_file_idx ON links(file_id);
+CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
 CREATE TABLE IF NOT EXISTS attempts (
  scope TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
  PRIMARY KEY(scope,bucket)
@@ -130,16 +148,22 @@ def guard():
     g.user = None
     if request.endpoint in ("health", "ready", "static"):
         return
-    if session.get("uid"):
-        row = db().execute("SELECT * FROM users WHERE id=? AND enabled=1", (session["uid"],)).fetchone()
-        if row and row["version"] == session.get("version"):
+    if session.get("sid"):
+        row = db().execute("""SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id
+            WHERE s.token_hash=? AND s.expires>? AND u.enabled=1 AND s.version=u.version""",
+            (digest(session["sid"]),int(time.time()))).fetchone()
+        if row:
             g.user = row
         else:
             session.clear()
+    elif session.get("uid"):
+        session.clear()
+    if request.endpoint == "upload" and not g.user:
+        abort(401)
     if request.method == "POST":
         expected = session.get("csrf", "")
         actual = request.form.get("csrf", "")
-        if not expected or not hmac.compare_digest(expected, actual):
+        if not expected or not hmac.compare_digest(expected.encode(), actual.encode()):
             abort(400, "Solicitud no válida (CSRF). Recarga la página.")
 
 @app.after_request
@@ -194,13 +218,24 @@ def folder_valid(folder):
         abort(400)
     return "/".join(name_valid(part, 80) for part in folder.split("/"))
 
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+def revoke_current():
+    if session.get("sid"):
+        db().execute("DELETE FROM sessions WHERE token_hash=?",(digest(session["sid"]),))
+
 def login_user(row):
+    revoke_current()
     session.clear()
     session.permanent = True
-    session["uid"] = row["id"]
-    session["version"] = row["version"]
+    sid = secrets.token_urlsafe(32)
+    session["sid"] = sid
+    with tx() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires<=?",(int(time.time()),))
+        conn.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(sid),row["id"],int(time.time())+28800,row["version"]))
+        audit("login", actor=row["username"])
     csrf()
-    audit("login", actor=row["username"])
     return redirect(url_for("home"))
 
 def totp_step(secret, code):
@@ -220,7 +255,7 @@ def health():
 @app.get("/readyz")
 def ready():
     db().execute("SELECT id FROM users LIMIT 1").fetchone()
-    if not os.access(FILES, os.W_OK):
+    if not os.access(FILES, os.W_OK) or not os.access(DATA, os.W_OK):
         return {"status":"not ready"}, 503
     return {"status":"ready"}
 
@@ -237,6 +272,7 @@ def login():
         flash("Credenciales incorrectas.")
         return redirect(url_for("login"))
     if row["totp"]:
+        revoke_current()
         session.clear()
         session["pending"] = [row["id"], row["version"], int(time.time())+300]
         csrf()
@@ -267,6 +303,7 @@ def mfa_login():
 def logout():
     if g.user:
         audit("logout")
+    revoke_current()
     session.clear()
     return redirect(url_for("login"))
 
@@ -277,18 +314,36 @@ def home():
     uid = g.user["id"]
     rows = db().execute("""
         SELECT DISTINCT f.*,u.username AS owner_name FROM files f JOIN users u ON u.id=f.owner
-        WHERE f.owner=? OR ?='admin' OR EXISTS (
+        WHERE NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
+        AND (f.owner=? OR ?='admin' OR EXISTS (
           SELECT 1 FROM grants a JOIN members m ON m.group_id=a.group_id
-          WHERE a.file_id=f.id AND m.user_id=?) ORDER BY f.created DESC
+          WHERE a.file_id=f.id AND m.user_id=?)) ORDER BY f.created DESC
     """,(uid,g.user["role"],uid)).fetchall()
     used = db().execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (uid,)).fetchone()[0]
-    query = request.args.get("q","").casefold()
-    rows = [r for r in rows if query in (r["name"]+" "+r["folder"]).casefold()]
-    return render_template("page.html",page="home",files=rows,used=used,query=query)
+    query = request.args.get("q","")[:200].casefold()
+    view = request.args.get("view","all")
+    folder = request.args.get("folder")
+    favorites = {r[0] for r in db().execute("SELECT file_id FROM favorites WHERE user_id=?",(uid,))}
+    folders = sorted({r["folder"] for r in rows if r["folder"]},key=str.casefold)
+    if view == "favorites":
+        rows = [r for r in rows if r["id"] in favorites]
+    elif view == "mine":
+        rows = [r for r in rows if r["owner"] == uid]
+    elif view == "shared":
+        rows = [r for r in rows if r["owner"] != uid]
+    rows = [r for r in rows if (folder is None or r["folder"]==folder) and query in (r["name"]+" "+r["folder"]).casefold()]
+    sort = request.args.get("sort","recent")
+    if sort=="name":
+        rows.sort(key=lambda r:r["name"].casefold())
+    elif sort=="size":
+        rows.sort(key=lambda r:r["size"],reverse=True)
+    total=len(rows)
+    p=integer(request.args.get("p","1"),1,1000000)
+    return render_template("page.html",page="home",files=rows[(p-1)*50:p*50],used=used,query=query,view=view,folder=folder,folders=folders,favorites=favorites,sort=sort,p=p,total=total)
 
 def get_file(fid, manage=False):
     auth()
-    row = db().execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+    row = db().execute("SELECT * FROM files WHERE id=? AND NOT EXISTS (SELECT 1 FROM trash WHERE file_id=files.id)", (fid,)).fetchone()
     if not row:
         abort(404)
     if row["owner"] == g.user["id"] or g.user["role"] == "admin":
@@ -300,42 +355,101 @@ def get_file(fid, manage=False):
 @app.post("/upload")
 def upload():
     auth()
-    up = request.files.get("file")
-    if not up or not up.filename:
-        abort(400,"Selecciona un archivo")
-    name = name_valid(up.filename)
+    uploads = request.files.getlist("file")
+    if not uploads or any(not up.filename for up in uploads) or len(uploads)>50:
+        abort(400,"Selecciona entre 1 y 50 archivos")
     folder = folder_valid(request.form.get("folder",""))
-    fid = secrets.token_hex(24)
-    path = FILES / fid
-    count = 0
+    names = [name_valid(up.filename) for up in uploads]
+    staged = []
+    total = 0
     committed = False
     try:
-        with path.open("xb") as out:
-            while True:
-                chunk = up.stream.read(1024*1024)
-                if not chunk:
-                    break
-                count += len(chunk)
-                if count > MAX_BYTES:
-                    abort(413)
-                out.write(chunk)
-            out.flush()
-            os.fsync(out.fileno())
+        for up,name in zip(uploads,names):
+            fid = secrets.token_hex(24)
+            path = FILES / fid
+            count = 0
+            with path.open("xb") as out:
+                staged.append((fid,name,0))
+                while True:
+                    chunk = up.stream.read(1024*1024)
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    total += len(chunk)
+                    if total>MAX_BYTES:
+                        abort(413)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            staged[-1]=(fid,name,count)
         with tx() as conn:
             current = conn.execute("SELECT quota,enabled,version FROM users WHERE id=?", (g.user["id"],)).fetchone()
             used = conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (g.user["id"],)).fetchone()[0]
-            if not current["enabled"] or current["version"] != g.user["version"]:
+            if not current or not current["enabled"] or current["version"] != g.user["version"]:
                 abort(403)
-            if used+count > current["quota"]:
+            if used+total>current["quota"]:
                 abort(413,"Cuota de almacenamiento superada")
-            conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",(fid,g.user["id"],name,folder,count,int(time.time())))
-            audit("upload",fid)
+            for fid,name,count in staged:
+                conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",(fid,g.user["id"],name,folder,count,int(time.time())))
+                audit("upload",fid)
         committed = True
     finally:
         if not committed:
-            path.unlink(missing_ok=True)
-    flash("Archivo subido.")
+            for fid,_,_ in staged:
+                (FILES/fid).unlink(missing_ok=True)
+    flash(f"{len(staged)} archivo(s) subido(s).")
     return redirect(url_for("home"))
+
+@app.post("/files/<fid>/favorite")
+def favorite(fid):
+    get_file(fid)
+    with tx() as conn:
+        key=(g.user["id"],fid)
+        if conn.execute("SELECT 1 FROM favorites WHERE user_id=? AND file_id=?",key).fetchone():
+            conn.execute("DELETE FROM favorites WHERE user_id=? AND file_id=?",key)
+        else:
+            conn.execute("INSERT INTO favorites VALUES(?,?)",key)
+    return redirect(url_for("home",view="favorites" if request.form.get("view")=="favorites" else "all"))
+
+@app.route("/trash",methods=["GET","POST"])
+def trash_page():
+    auth()
+    if request.method=="POST":
+        fid=request.form.get("fid","")
+        action=request.form.get("action")
+        with tx() as conn:
+            row=conn.execute("SELECT f.* FROM files f JOIN trash t ON t.file_id=f.id WHERE f.id=?",(fid,)).fetchone()
+            if not row:
+                abort(404)
+            if row["owner"]!=g.user["id"] and g.user["role"]!="admin":
+                abort(403)
+            if action=="restore":
+                conn.execute("DELETE FROM trash WHERE file_id=?",(fid,))
+                audit("file_restored",fid)
+            elif action=="purge":
+                conn.execute("DELETE FROM files WHERE id=?",(fid,))
+                audit("file_purged",fid)
+            else:
+                abort(400)
+        if action=="purge":
+            (FILES/fid).unlink(missing_ok=True)
+        return redirect(url_for("trash_page"))
+    rows=db().execute("""SELECT f.*,t.deleted FROM files f JOIN trash t ON t.file_id=f.id
+        WHERE f.owner=? OR ?='admin' ORDER BY t.deleted DESC""",(g.user["id"],g.user["role"])).fetchall()
+    return render_template("page.html",page="trash",files=rows)
+
+@app.get("/admin/audit.csv")
+def audit_export():
+    auth(True)
+    def clean(value):
+        s=str(value)
+        return "'"+s if s.lstrip().startswith(("=","+","-","@")) or s.startswith(("\t","\r","\n")) else s
+    out=io.StringIO()
+    writer=csv.writer(out)
+    writer.writerow(["Fecha UTC","Usuario","Acción","Detalle"])
+    for row in db().execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100000"):
+        writer.writerow([fmt(row["at"]),clean(row["actor"]),clean(row["action"]),clean(row["detail"])])
+    return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=opentransfer-audit.csv"})
 
 def download_response(row):
     path = FILES / row["id"]
@@ -360,6 +474,13 @@ def manage(fid):
             with tx() as conn:
                 conn.execute("UPDATE files SET name=?,folder=? WHERE id=?", (name,folder,fid))
                 audit("file_edited",fid)
+        elif action == "trash":
+            with tx() as conn:
+                conn.execute("INSERT OR IGNORE INTO trash VALUES(?,?)",(fid,int(time.time())))
+                conn.execute("DELETE FROM links WHERE file_id=?",(fid,))
+                conn.execute("DELETE FROM grants WHERE file_id=?",(fid,))
+                audit("file_trashed",fid)
+            return redirect(url_for("trash_page"))
         elif action == "delete":
             with tx() as conn:
                 conn.execute("DELETE FROM files WHERE id=?", (fid,))
@@ -403,7 +524,8 @@ def shared(token):
     if len(token)>100:
         abort(404)
     sql = """SELECT f.*,l.password AS link_password,l.expires,l.max_downloads,l.downloads
-        FROM links l JOIN files f ON f.id=l.file_id WHERE l.token=?"""
+        FROM links l JOIN files f ON f.id=l.file_id WHERE l.token=?
+        AND NOT EXISTS (SELECT 1 FROM trash WHERE file_id=f.id)"""
     row = db().execute(sql,(token,)).fetchone()
     def valid(r):
         return r and r["expires"]>time.time() and (not r["max_downloads"] or r["downloads"]<r["max_downloads"])
@@ -432,6 +554,11 @@ def account():
         if not check_password_hash(g.user["password"],request.form.get("current","")[:257]):
             abort(403,"Contraseña incorrecta")
         action = request.form.get("action")
+        if action == "logout_all":
+            db().execute("UPDATE users SET version=version+1 WHERE id=?",(g.user["id"],))
+            revoke_current()
+            session.clear()
+            return redirect(url_for("login"))
         if action == "password":
             new = request.form.get("new","")
             if not password_valid(new):
@@ -523,7 +650,9 @@ def admin():
     groups = db().execute("SELECT * FROM groups ORDER BY name").fetchall()
     members = {(r[0],r[1]) for r in db().execute("SELECT user_id,group_id FROM members")}
     logs = db().execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200").fetchall()
-    return render_template("page.html",page="admin",users=users,groups=groups,members=members,logs=logs)
+    usage=shutil.disk_usage(FILES)
+    stats={"files":db().execute("SELECT COUNT(*) FROM files").fetchone()[0],"bytes":db().execute("SELECT COALESCE(SUM(size),0) FROM files").fetchone()[0],"free":usage.free,"links":db().execute("SELECT COUNT(*) FROM links WHERE expires>?",(int(time.time()),)).fetchone()[0]}
+    return render_template("page.html",page="admin",users=users,groups=groups,members=members,logs=logs,stats=stats)
 
 @app.errorhandler(400)
 @app.errorhandler(401)

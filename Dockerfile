@@ -8,4 +8,4 @@ COPY --chown=ot:ot templates /app/templates
 COPY --chown=ot:ot static /app/static
 USER ot
 EXPOSE 8080
-CMD ["gunicorn","--bind","0.0.0.0:8080","--workers","2","--threads","4","--timeout","600","--access-logfile","-","app:app"]
+CMD ["gunicorn","--bind","0.0.0.0:8080","--workers","2","--threads","4","--timeout","600","app:app"]
