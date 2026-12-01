@@ -12,5 +12,25 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
-      - run: bash -n install.sh backup.sh
+      - run: bash -n install.sh backup.sh install-docker.sh backup-docker.sh deploy/opentransfer-admin
       - run: docker build -t opentransfer:test .
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native service
+        run: |
+          printf 'testadmin\nTest-password-12345\nTest-password-12345\n' | sudo bash install.sh --port 18080
+          sudo systemctl is-active opentransfer
+          curl --fail http://127.0.0.1:18080/readyz
+          sudo systemctl restart opentransfer
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail http://127.0.0.1:18080/login
+      - name: Backup and reinstall preserving data
+        run: |
+          sudo bash backup.sh
+          sudo bash install.sh
+          curl --fail http://127.0.0.1:18080/readyz
+          sudo test -f /var/lib/opentransfer/data/opentransfer.db
+      - name: Diagnostics
+        if: failure()
+        run: sudo journalctl -u opentransfer --no-pager -n 100

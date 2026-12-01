@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")"
+set -Eeuo pipefail
 umask 077
-mkdir -p backups
-# SQLite + archivos requieren una instantánea consistente. Se detiene la aplicación.
-# Para NAS externo, incluir también su contenido mediante una copia independiente.
-if ! grep -qx 'OT_STORAGE=./files' .env; then
-  echo 'Almacenamiento externo: realiza una instantánea coordinada del NAS y de data/.'
+[[ "$(id -u)" == 0 ]] || { echo "Ejecuta con sudo."; exit 1; }
+CONFIG=/etc/opentransfer/instance.env
+STATE=/var/lib/opentransfer
+[[ -f "$CONFIG" ]] || { echo "No hay instalación nativa; para Docker usa backup-docker.sh"; exit 1; }
+exec 9>/run/lock/opentransfer-install.lock
+flock -n 9 || { echo "Otra operación está activa."; exit 1; }
+source "$CONFIG"
+[[ "$OT_DATA" == "$STATE/data" && "$OT_FILES" == "$STATE/files" ]] || { echo "Almacenamiento externo: realiza una instantánea coordinada con el NAS."; exit 1; }
+install -d -m 0700 /var/backups/opentransfer
+was_active=0
+if systemctl is-active --quiet opentransfer.service; then was_active=1; fi
+restart() { if [[ "$was_active" == 1 ]]; then systemctl start opentransfer.service; fi; }
+trap restart EXIT
+systemctl stop opentransfer.service
+target="/var/backups/opentransfer/opentransfer-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+tmp="$(mktemp /var/backups/opentransfer/.backup.XXXXXXXX)"
+if tar -czf "$tmp" -C / etc/opentransfer var/lib/opentransfer/data var/lib/opentransfer/files; then
+  mv "$tmp" "$target"
+else
+  rm -f "$tmp"
   exit 1
 fi
-docker compose stop app
-trap 'docker compose start app' EXIT
-tar -czf "backups/opentransfer-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" .env data files
-echo 'Backup creado; contiene secretos, conserva el archivo con acceso restringido.'
+echo "Copia: $target (contiene secretos; protege su acceso)."
