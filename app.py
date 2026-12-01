@@ -1,0 +1,560 @@
+import os
+import re
+import sys
+import time
+import secrets
+import sqlite3
+import hmac
+from pathlib import Path
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from getpass import getpass
+
+import pyotp
+from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+from werkzeug.security import generate_password_hash, check_password_hash
+
+DATA = Path(os.environ.get("OT_DATA", "/data"))
+FILES = Path(os.environ.get("OT_FILES", "/files"))
+DB = DATA / "opentransfer.db"
+MAX_BYTES = int(os.environ.get("OT_MAX_UPLOAD_MB", "1024")) * 1024**2
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.environ["OT_SECRET"],
+    MAX_CONTENT_LENGTH=MAX_BYTES + 1024**2,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("OT_SECURE_COOKIE", "0") == "1",
+    PERMANENT_SESSION_LIFETIME=28800,
+)
+if len(app.secret_key) < 32:
+    raise RuntimeError("OT_SECRET must contain at least 32 characters")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+ id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
+ role TEXT NOT NULL CHECK(role IN ('admin','user')), enabled INTEGER NOT NULL DEFAULT 1,
+ quota INTEGER NOT NULL DEFAULT 10737418240, version INTEGER NOT NULL DEFAULT 0,
+ totp TEXT, last_totp INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS members (
+ user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+ group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE, PRIMARY KEY(user_id,group_id)
+);
+CREATE TABLE IF NOT EXISTS files (
+ id TEXT PRIMARY KEY, owner INTEGER NOT NULL REFERENCES users(id), name TEXT NOT NULL,
+ folder TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+ file_id TEXT REFERENCES files(id) ON DELETE CASCADE,
+ group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE, PRIMARY KEY(file_id,group_id)
+);
+CREATE TABLE IF NOT EXISTS links (
+ token TEXT PRIMARY KEY, file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+ password TEXT, expires INTEGER NOT NULL, max_downloads INTEGER NOT NULL DEFAULT 0,
+ downloads INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS audit (
+ id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
+ detail TEXT NOT NULL, at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attempts (
+ scope TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
+ PRIMARY KEY(scope,bucket)
+);
+"""
+
+def connect():
+    db = sqlite3.connect(DB, timeout=30, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA busy_timeout=30000")
+    return db
+
+def init_db():
+    DATA.mkdir(parents=True, exist_ok=True)
+    FILES.mkdir(parents=True, exist_ok=True)
+    with connect() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(SCHEMA)
+
+def db():
+    if "db" not in g:
+        g.db = connect()
+    return g.db
+
+@app.teardown_appcontext
+def close_db(_err):
+    conn = g.pop("db", None)
+    if conn is not None:
+        conn.close()
+
+@contextmanager
+def tx():
+    conn = db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+def audit(action, detail="", actor=None):
+    db().execute("INSERT INTO audit(actor,action,detail,at) VALUES(?,?,?,?)",
+                 (actor or (g.user["username"] if g.get("user") else "anonymous"),
+                  action, detail, int(time.time())))
+
+def rate(scope, limit):
+    bucket = int(time.time()) // 300
+    key = scope + ":" + (request.remote_addr or "unknown")
+    with tx() as conn:
+        conn.execute("DELETE FROM attempts WHERE bucket < ?", (bucket-2,))
+        conn.execute("INSERT INTO attempts VALUES(?,?,1) ON CONFLICT(scope,bucket) DO UPDATE SET count=count+1", (key,bucket))
+        n = conn.execute("SELECT count FROM attempts WHERE scope=? AND bucket=?", (key,bucket)).fetchone()[0]
+    if n > limit:
+        abort(429, "Demasiados intentos. Prueba en unos minutos.")
+
+def csrf():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(32)
+    return session["csrf"]
+
+@app.context_processor
+def common():
+    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt}
+
+@app.before_request
+def guard():
+    g.user = None
+    if request.endpoint in ("health", "ready", "static"):
+        return
+    if session.get("uid"):
+        row = db().execute("SELECT * FROM users WHERE id=? AND enabled=1", (session["uid"],)).fetchone()
+        if row and row["version"] == session.get("version"):
+            g.user = row
+        else:
+            session.clear()
+    if request.method == "POST":
+        expected = session.get("csrf", "")
+        actual = request.form.get("csrf", "")
+        if not expected or not hmac.compare_digest(expected, actual):
+            abort(400, "Solicitud no válida (CSRF). Recarga la página.")
+
+@app.after_request
+def headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    response.headers["Cache-Control"] = "no-store"
+    if app.config["SESSION_COOKIE_SECURE"]:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
+def fmt(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+def sizefmt(n):
+    return f"{n / 1024**2:.2f} MiB" if n >= 1024**2 else f"{n / 1024:.1f} KiB"
+
+def auth(admin=False):
+    if not g.user:
+        abort(401)
+    if admin and g.user["role"] != "admin":
+        abort(403)
+
+def username_valid(name):
+    return bool(re.fullmatch(r"[a-zA-Z0-9_.-]{3,48}", name))
+
+def password_valid(password):
+    return 12 <= len(password) <= 256
+
+def integer(value, low, high):
+    try:
+        n = int(value)
+    except (ValueError, TypeError):
+        abort(400, "Número inválido")
+    if not low <= n <= high:
+        abort(400, "Número fuera de rango")
+    return n
+
+def name_valid(name, maxlen=200):
+    name = name.strip()
+    if not name or len(name) > maxlen or name in (".","..") or any(c in "/\\" or ord(c)<32 or ord(c)==127 for c in name):
+        abort(400, "Nombre inválido")
+    return name
+
+def folder_valid(folder):
+    folder = folder.strip().strip("/")
+    if not folder:
+        return ""
+    if len(folder)>300:
+        abort(400)
+    return "/".join(name_valid(part, 80) for part in folder.split("/"))
+
+def login_user(row):
+    session.clear()
+    session.permanent = True
+    session["uid"] = row["id"]
+    session["version"] = row["version"]
+    csrf()
+    audit("login", actor=row["username"])
+    return redirect(url_for("home"))
+
+def totp_step(secret, code):
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return None
+    now = int(time.time()) // 30
+    totp = pyotp.TOTP(secret)
+    for step in (now, now-1, now+1):
+        if hmac.compare_digest(totp.at(step*30), code):
+            return step
+    return None
+
+@app.get("/healthz")
+def health():
+    return {"status":"ok"}
+
+@app.get("/readyz")
+def ready():
+    db().execute("SELECT id FROM users LIMIT 1").fetchone()
+    if not os.access(FILES, os.W_OK):
+        return {"status":"not ready"}, 503
+    return {"status":"ready"}
+
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "GET":
+        return render_template("page.html", page="login")
+    rate("login", 15)
+    name = request.form.get("username","").strip().lower()
+    password = request.form.get("password","")
+    row = db().execute("SELECT * FROM users WHERE username=? AND enabled=1", (name,)).fetchone()
+    if not row or len(password)>256 or not check_password_hash(row["password"],password):
+        audit("login_failed", actor=name[:48] or "anonymous")
+        flash("Credenciales incorrectas.")
+        return redirect(url_for("login"))
+    if row["totp"]:
+        session.clear()
+        session["pending"] = [row["id"], row["version"], int(time.time())+300]
+        csrf()
+        return redirect(url_for("mfa_login"))
+    return login_user(row)
+
+@app.route("/mfa-login", methods=["GET","POST"])
+def mfa_login():
+    pending = session.get("pending")
+    if not pending or pending[2] < time.time():
+        session.clear()
+        return redirect(url_for("login"))
+    if request.method == "GET":
+        return render_template("page.html", page="mfa_login")
+    rate("mfa", 12)
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id=? AND version=? AND enabled=1", pending[:2]).fetchone()
+        if not row or not row["totp"]:
+            abort(403)
+        step = totp_step(row["totp"], request.form.get("code",""))
+        if step is None or step <= row["last_totp"]:
+            flash("Código inválido o ya utilizado.")
+            return redirect(url_for("mfa_login"))
+        conn.execute("UPDATE users SET last_totp=? WHERE id=?", (step,row["id"]))
+    return login_user(row)
+
+@app.post("/logout")
+def logout():
+    if g.user:
+        audit("logout")
+    session.clear()
+    return redirect(url_for("login"))
+
+@app.get("/")
+def home():
+    if not g.user:
+        return redirect(url_for("login"))
+    uid = g.user["id"]
+    rows = db().execute("""
+        SELECT DISTINCT f.*,u.username AS owner_name FROM files f JOIN users u ON u.id=f.owner
+        WHERE f.owner=? OR ?='admin' OR EXISTS (
+          SELECT 1 FROM grants a JOIN members m ON m.group_id=a.group_id
+          WHERE a.file_id=f.id AND m.user_id=?) ORDER BY f.created DESC
+    """,(uid,g.user["role"],uid)).fetchall()
+    used = db().execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (uid,)).fetchone()[0]
+    query = request.args.get("q","").casefold()
+    rows = [r for r in rows if query in (r["name"]+" "+r["folder"]).casefold()]
+    return render_template("page.html",page="home",files=rows,used=used,query=query)
+
+def get_file(fid, manage=False):
+    auth()
+    row = db().execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+    if not row:
+        abort(404)
+    if row["owner"] == g.user["id"] or g.user["role"] == "admin":
+        return row
+    if not manage and db().execute("SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id WHERE a.file_id=? AND m.user_id=?", (fid,g.user["id"])).fetchone():
+        return row
+    abort(403)
+
+@app.post("/upload")
+def upload():
+    auth()
+    up = request.files.get("file")
+    if not up or not up.filename:
+        abort(400,"Selecciona un archivo")
+    name = name_valid(up.filename)
+    folder = folder_valid(request.form.get("folder",""))
+    fid = secrets.token_hex(24)
+    path = FILES / fid
+    count = 0
+    committed = False
+    try:
+        with path.open("xb") as out:
+            while True:
+                chunk = up.stream.read(1024*1024)
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > MAX_BYTES:
+                    abort(413)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        with tx() as conn:
+            current = conn.execute("SELECT quota,enabled,version FROM users WHERE id=?", (g.user["id"],)).fetchone()
+            used = conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (g.user["id"],)).fetchone()[0]
+            if not current["enabled"] or current["version"] != g.user["version"]:
+                abort(403)
+            if used+count > current["quota"]:
+                abort(413,"Cuota de almacenamiento superada")
+            conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",(fid,g.user["id"],name,folder,count,int(time.time())))
+            audit("upload",fid)
+        committed = True
+    finally:
+        if not committed:
+            path.unlink(missing_ok=True)
+    flash("Archivo subido.")
+    return redirect(url_for("home"))
+
+def download_response(row):
+    path = FILES / row["id"]
+    if not path.is_file():
+        abort(404)
+    return send_file(path, as_attachment=True, download_name=row["name"], mimetype="application/octet-stream", conditional=False)
+
+@app.get("/files/<fid>/download")
+def download(fid):
+    row = get_file(fid)
+    audit("download",fid)
+    return download_response(row)
+
+@app.route("/files/<fid>", methods=["GET","POST"])
+def manage(fid):
+    row = get_file(fid, True)
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "rename":
+            name = name_valid(request.form.get("name",""))
+            folder = folder_valid(request.form.get("folder",""))
+            with tx() as conn:
+                conn.execute("UPDATE files SET name=?,folder=? WHERE id=?", (name,folder,fid))
+                audit("file_edited",fid)
+        elif action == "delete":
+            with tx() as conn:
+                conn.execute("DELETE FROM files WHERE id=?", (fid,))
+                audit("file_deleted",fid)
+            (FILES/fid).unlink(missing_ok=True)
+            return redirect(url_for("home"))
+        elif action in ("grant","ungrant"):
+            gid = integer(request.form.get("group"),1,2**31-1)
+            with tx() as conn:
+                if not conn.execute("SELECT 1 FROM groups WHERE id=?", (gid,)).fetchone():
+                    abort(404)
+                if action == "grant":
+                    conn.execute("INSERT OR IGNORE INTO grants VALUES(?,?)",(fid,gid))
+                else:
+                    conn.execute("DELETE FROM grants WHERE file_id=? AND group_id=?",(fid,gid))
+                audit(action,fid)
+        elif action == "share":
+            days = integer(request.form.get("days"),1,365)
+            limit = integer(request.form.get("limit"),0,100000)
+            pw = request.form.get("password","")
+            if pw and not password_valid(pw):
+                abort(400,"La contraseña debe tener entre 12 y 256 caracteres")
+            token = secrets.token_urlsafe(32)
+            with tx() as conn:
+                conn.execute("INSERT INTO links VALUES(?,?,?,?,?,0)",(token,fid,generate_password_hash(pw) if pw else None,int(time.time())+days*86400,limit))
+                audit("link_created",fid)
+        elif action == "revoke":
+            with tx() as conn:
+                conn.execute("DELETE FROM links WHERE token=? AND file_id=?", (request.form.get("token"),fid))
+                audit("link_revoked",fid)
+        else:
+            abort(400)
+        return redirect(url_for("manage",fid=fid))
+    groups = db().execute("SELECT * FROM groups ORDER BY name").fetchall()
+    grants = {r[0] for r in db().execute("SELECT group_id FROM grants WHERE file_id=?", (fid,))}
+    links = db().execute("SELECT * FROM links WHERE file_id=?", (fid,)).fetchall()
+    return render_template("page.html",page="manage",file=row,groups=groups,grants=grants,links=links)
+
+@app.route("/s/<token>",methods=["GET","POST"])
+def shared(token):
+    if len(token)>100:
+        abort(404)
+    sql = """SELECT f.*,l.password AS link_password,l.expires,l.max_downloads,l.downloads
+        FROM links l JOIN files f ON f.id=l.file_id WHERE l.token=?"""
+    row = db().execute(sql,(token,)).fetchone()
+    def valid(r):
+        return r and r["expires"]>time.time() and (not r["max_downloads"] or r["downloads"]<r["max_downloads"])
+    if not valid(row):
+        abort(404,"Enlace caducado o no disponible")
+    if request.method == "GET":
+        return render_template("page.html",page="shared",file=row)
+    rate("share",60)
+    password = request.form.get("password","")
+    if row["link_password"] and (len(password)>256 or not check_password_hash(row["link_password"],password)):
+        flash("Contraseña incorrecta.")
+        return redirect(url_for("shared",token=token))
+    with tx() as conn:
+        row = conn.execute(sql,(token,)).fetchone()
+        if not valid(row) or not (FILES/row["id"]).is_file():
+            abort(404)
+        conn.execute("UPDATE links SET downloads=downloads+1 WHERE token=?", (token,))
+        audit("shared_download",row["id"])
+    return download_response(row)
+
+@app.route("/account",methods=["GET","POST"])
+def account():
+    auth()
+    if request.method == "POST":
+        rate("account",15)
+        if not check_password_hash(g.user["password"],request.form.get("current","")[:257]):
+            abort(403,"Contraseña incorrecta")
+        action = request.form.get("action")
+        if action == "password":
+            new = request.form.get("new","")
+            if not password_valid(new):
+                abort(400,"Usa entre 12 y 256 caracteres")
+            db().execute("UPDATE users SET password=?,version=version+1 WHERE id=?", (generate_password_hash(new),g.user["id"]))
+            session.clear()
+            return redirect(url_for("login"))
+        if action == "mfa_start":
+            if g.user["totp"]:
+                abort(400)
+            session["enroll"] = pyotp.random_base32()
+        elif action == "mfa_enable":
+            secret = session.get("enroll")
+            step = totp_step(secret,request.form.get("code","")) if secret else None
+            if g.user["totp"] or step is None:
+                abort(400,"Código inválido")
+            db().execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=?", (secret,step,g.user["id"]))
+            session.clear()
+            return redirect(url_for("login"))
+        elif action == "mfa_disable":
+            step = totp_step(g.user["totp"],request.form.get("code","")) if g.user["totp"] else None
+            if step is None or step <= g.user["last_totp"]:
+                abort(403,"Código inválido o reutilizado")
+            db().execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(g.user["id"],))
+            session.clear()
+            return redirect(url_for("login"))
+        else:
+            abort(400)
+        return redirect(url_for("account"))
+    return render_template("page.html",page="account",enroll=session.get("enroll"))
+
+@app.route("/admin",methods=["GET","POST"])
+def admin():
+    auth(True)
+    if request.method == "POST":
+        action = request.form.get("action")
+        try:
+            with tx() as conn:
+                if action == "create":
+                    name = request.form.get("username","").strip().lower()
+                    pw = request.form.get("password","")
+                    role = request.form.get("role","user")
+                    quota = integer(request.form.get("quota"),1,1048576)*1024**2
+                    if not username_valid(name) or not password_valid(pw) or role not in ("admin","user"):
+                        abort(400,"Usuario, contraseña o rol inválido")
+                    conn.execute("INSERT INTO users(username,password,role,quota) VALUES(?,?,?,?)",(name,generate_password_hash(pw),role,quota))
+                    audit("user_created",name)
+                elif action in ("toggle","quota","reset"):
+                    uid = integer(request.form.get("uid"),1,2**31-1)
+                    row = conn.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
+                    if not row:
+                        abort(404)
+                    if action == "toggle":
+                        if uid == g.user["id"]:
+                            abort(400,"No puedes desactivar tu propia cuenta")
+                        conn.execute("UPDATE users SET enabled=1-enabled,version=version+1 WHERE id=?",(uid,))
+                    elif action == "reset":
+                        if uid == g.user["id"]:
+                            abort(400,"Usa tu perfil")
+                        pw = request.form.get("password","")
+                        if not password_valid(pw):
+                            abort(400,"Contraseña inválida")
+                        conn.execute("UPDATE users SET password=?,totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(generate_password_hash(pw),uid))
+                    else:
+                        conn.execute("UPDATE users SET quota=? WHERE id=?",(integer(request.form.get("quota"),1,1048576)*1024**2,uid))
+                    audit(action,row["username"])
+                elif action == "group":
+                    name = name_valid(request.form.get("name",""),80)
+                    conn.execute("INSERT INTO groups(name) VALUES(?)",(name,))
+                    audit("group_created",name)
+                elif action in ("member","remove_member"):
+                    uid = integer(request.form.get("uid"),1,2**31-1)
+                    gid = integer(request.form.get("gid"),1,2**31-1)
+                    if action == "member":
+                        conn.execute("INSERT OR IGNORE INTO members VALUES(?,?)",(uid,gid))
+                    else:
+                        conn.execute("DELETE FROM members WHERE user_id=? AND group_id=?",(uid,gid))
+                    audit(action,f"{uid}:{gid}")
+                elif action == "delete_group":
+                    gid = integer(request.form.get("gid"),1,2**31-1)
+                    conn.execute("DELETE FROM groups WHERE id=?",(gid,))
+                    audit(action,str(gid))
+                else:
+                    abort(400)
+        except sqlite3.IntegrityError:
+            flash("El registro ya existe o no es válido.")
+        return redirect(url_for("admin"))
+    users = db().execute("SELECT u.*,COALESCE((SELECT SUM(size) FROM files WHERE owner=u.id),0) AS used FROM users u ORDER BY username").fetchall()
+    groups = db().execute("SELECT * FROM groups ORDER BY name").fetchall()
+    members = {(r[0],r[1]) for r in db().execute("SELECT user_id,group_id FROM members")}
+    logs = db().execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200").fetchall()
+    return render_template("page.html",page="admin",users=users,groups=groups,members=members,logs=logs)
+
+@app.errorhandler(400)
+@app.errorhandler(401)
+@app.errorhandler(403)
+@app.errorhandler(404)
+@app.errorhandler(413)
+@app.errorhandler(429)
+def error(exc):
+    return render_template("page.html",page="error",error=exc),exc.code
+
+def cli():
+    init_db()
+    if len(sys.argv)!=2 or sys.argv[1] not in ("init","reset-admin"):
+        raise SystemExit("Usage: python app.py init | reset-admin")
+    name=input("Usuario administrador: ").strip().lower()
+    pw=getpass("Contraseña (mínimo 12 caracteres): ")
+    if not username_valid(name) or not password_valid(pw) or pw!=getpass("Repite contraseña: "):
+        raise SystemExit("Datos inválidos")
+    conn=connect()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if sys.argv[1]=="init":
+            if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                raise SystemExit("Ya existe una cuenta. No se modificó nada.")
+            conn.execute("INSERT INTO users(username,password,role) VALUES(?,?,'admin')",(name,generate_password_hash(pw)))
+        else:
+            cur=conn.execute("UPDATE users SET password=?,totp=NULL,last_totp=-1,enabled=1,version=version+1 WHERE username=? AND role='admin'",(generate_password_hash(pw),name))
+            if not cur.rowcount:
+                raise SystemExit("Administrador no encontrado")
+    print("Administrador preparado.")
+
+init_db()
+if __name__=="__main__":
+    cli()

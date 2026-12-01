@@ -1,23 +1,8 @@
-# Local configuration and secrets
 .env
-.env.*
-!.env.example
-config/instance.env
-*.pem
-*.key
-
-# Go
-/bin/
-/dist/
-/coverage.out
-
-# Local state and backups
-/data/
-/backups/
-/tmp/
-*.log
-
-# Editor / OS
-.DS_Store
-.idea/
-.vscode/
+data/
+files/
+backups/
+__pycache__/
+.pytest_cache/
+.venv/
+*.db*

@@ -1,16 +1,11 @@
-FROM golang:1.24-alpine AS builder
-WORKDIR /src
-COPY go.mod ./
-COPY cmd ./cmd
-COPY internal ./internal
-ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/opentransfer ./cmd/opentransfer
-
-FROM alpine:3.21
-RUN addgroup -S -g 10001 opentransfer && adduser -S -D -H -u 10001 -G opentransfer opentransfer \
-    && mkdir -p /var/lib/opentransfer/files \
-    && chown -R 10001:10001 /var/lib/opentransfer
-COPY --from=builder /out/opentransfer /usr/local/bin/opentransfer
-USER 10001:10001
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 10001 --create-home ot && mkdir -p /data /files && chown ot:ot /data /files
+COPY --chown=ot:ot app.py /app/
+COPY --chown=ot:ot templates /app/templates
+COPY --chown=ot:ot static /app/static
+USER ot
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/opentransfer"]
+CMD ["gunicorn","--bind","0.0.0.0:8080","--workers","2","--threads","4","--timeout","600","--access-logfile","-","app:app"]

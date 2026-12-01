@@ -2,63 +2,46 @@
 
 **Your files. Your server. Your control.**
 
-OpenTransfer es un proyecto autoalojado para transferir y compartir documentos con control organizativo. La visión incluye funciones inspiradas en suites como ownCloud —usuarios, grupos, carpetas, almacenamiento, cuotas, compartición y administración—, pero no se presenta como un clon completo ni como una alternativa lista para producción.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Reescritura 0.2.0: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
-> **Estado:** primera base de instalación y operaciones. El backend actual solo ofrece health/readiness y validación de configuración. Todavía no hay transferencias, autenticación ni panel de administración funcional. No lo expongas a Internet ni almacenes documentos sensibles todavía.
+## Instalación nueva
 
-## Empezar
-
-Requisitos: Linux x86_64/ARM64 y Docker Engine con Compose v2.
+Linux, Docker Engine, Docker Compose v2, OpenSSL y acceso sudo.
 
 ```bash
 git clone https://github.com/DavidMartinez-cirvianum/opentransfer.git
 cd opentransfer
-sudo ./install.sh
+sudo bash install.sh
 ```
 
-El instalador:
-- comprueba sistema, arquitectura, disco, memoria, herramientas y puerto;
-- prepara Docker Compose o, de forma inicial, un servicio Linux/systemd;
-- genera contraseñas y una clave aleatorias;
-- guarda la configuración en `/etc/opentransfer/instance.env` con permisos privados;
-- separa releases, configuración, PostgreSQL y archivos;
-- no cambia firewall, SSH, DNS ni proxy existente.
+El instalador genera el secreto, prepara directorios, pide un usuario administrador y arranca el servicio. Abre http://127.0.0.1:8080 en el host, o usa un túnel SSH. No contiene contraseñas predeterminadas. Para reiniciar una instalación existente usa `docker compose up -d --build`, no vuelvas a ejecutar el asistente de alta.
 
-Para instalar en modo nativo con PostgreSQL automático: `sudo ./install.sh --mode native --postgres install --bind 192.168.56.101 --port 5173 --yes`. En modo interactivo también puedes elegir un PostgreSQL existente; el instalador pide su URL ocultando la contraseña. Para NAS, primero monta SMB/NFS en el host y después ejecuta `sudo ./install.sh --storage nas --storage-path /mnt/opentransfer`.
+## Funciones
 
-Consulta [la guía de instalación](docs/INSTALLATION.md) y [todas las variables](docs/CONFIGURATION.md).
+- Usuarios locales, roles administrador/usuario, cuotas, bloqueo de cuentas, cambio y restablecimiento de contraseña.
+- MFA TOTP con clave manual y revocación de sesiones al cambiar credenciales.
+- Archivos con carga, descarga, cambio de nombre, carpetas lógicas y eliminación.
+- Grupos administrados y permisos de lectura/descarga por archivo. El administrador puede acceder a todos los archivos.
+- Enlaces públicos revocables con caducidad, contraseña opcional y límite de descargas.
+- Registro de actividad visible al administrador; endpoints /healthz y /readyz.
+- SQLite en disco local y archivos en almacenamiento local o NAS montado (configura OT_STORAGE en .env y permisos UID 10001). No uses SQLite sobre NAS.
+- Copia offline local: `sudo bash backup.sh`. Verifica la restauración en una instalación aislada antes de confiar en una copia.
 
-## Actualizaciones sin borrar datos
+## Seguridad y alcance
 
-Cuando haya una etiqueta estable publicada:
+Por defecto escucha solo en localhost. Para acceso remoto, coloca un proxy inverso HTTPS y configura OT_SECURE_COOKIE=1. No publiques HTTP en Internet. El límite de subida se configura con OT_MAX_UPLOAD_MB y debe ser compatible con /tmp, espacio libre y límites del proxy. El servidor aplica permisos en cada descarga y usa nombres internos aleatorios; el almacenamiento no debe servirse directamente por otro servidor web.
+
+Los archivos y la base de datos no están cifrados en reposo por la aplicación: usa almacenamiento cifrado si lo necesitas. Las claves TOTP y tokens se guardan en la base de datos; protege DB y backups. Los logs de auditoría no son inmutables. El límite de intentos se aplica por IP del socket (detrás de un proxy puede afectar a múltiples usuarios). Los administradores pueden restablecer MFA; el operador del host puede recuperar un administrador con `docker compose run --rm app python app.py reset-admin`. No hay códigos de recuperación automáticos.
+
+No incluye todavía S3, LDAP/AD, SSO, antivirus, cifrado de archivos, E2EE, alta disponibilidad, carga reanudable, exportación de auditoría o actualizador automático con rollback. La cuota controla bytes persistidos, no garantiza protección frente a agotamiento de disco por subidas simultáneas. Las carpetas son etiquetas de ruta lógica, no objetos con ACL heredadas. No se han migrado instalaciones antiguas ni datos existentes. Conserva el antiguo checkout y sus datos antes de cambiar de versión.
+
+## Pruebas
 
 ```bash
-sudo ./actualizador.sh v0.2.0
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
 ```
 
-El actualizador despliega un release nuevo, conserva los anteriores, respalda la configuración y PostgreSQL (Docker), cambia el enlace activo y verifica `/readyz`. Si falla, vuelve al release anterior. No borra los archivos, volúmenes, credenciales ni claves.
-
-Lee [la política de actualizaciones](docs/UPDATES.md) antes de actualizar. No hay todavía una etiqueta de release publicada ni un actualizador que deba ejecutarse en una instancia de producción.
-
-## Arquitectura
-
-- Backend: Go, monolito modular previsto.
-- Persistencia: PostgreSQL.
-- Almacenamiento inicial: filesystem local o NAS montado en Linux.
-- Despliegue: Docker Compose recomendado; systemd con PostgreSQL externo.
-- Seguridad y límites conocidos: [docs/SECURITY.md](docs/SECURITY.md).
-- Plan de producto: [docs/ROADMAP.md](docs/ROADMAP.md).
-
-## Desarrollo
-
-```bash
-go test ./...
-go vet ./...
-go run ./cmd/opentransfer
-```
-
-El servidor requiere las variables de entorno definidas en `config/instance.env.example`.
-
-## Alcance honesto
-
-El objetivo es construir una plataforma con capacidades empresariales comparables en amplitud a ownCloud, pero por fases: identidad y permisos primero; después transferencias y almacenamiento; posteriormente auditoría, seguridad avanzada e integraciones. Ninguna función se marcará como disponible hasta que el backend la aplique y esté probada.
+La suite usa una base y archivos temporales. No sustituye una auditoría de seguridad ni una prueba de despliegue. Antes de usar datos reales, ejecuta las pruebas y verifica backup/restauración, proxy y límites.
