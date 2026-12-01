@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.3.1: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.4.0: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -50,6 +50,16 @@ Si prefieres Docker Compose, ejecuta `sudo bash install-docker.sh`. Para actuali
 - Registro de actividad visible al administrador; endpoints /healthz y /readyz.
 - SQLite en disco local y archivos en almacenamiento local o NAS montado (configura OT_FILES en la instalación nativa, u OT_STORAGE y UID 10001 en Docker). No uses SQLite sobre NAS.
 - Copia offline local: `sudo bash backup.sh`. Verifica la restauración en una instalación aislada antes de confiar en una copia.
+
+## Novedades 0.4.0
+
+- Solicitudes de archivos a usuarios externos, con contraseña opcional, caducidad, límite acumulado de bytes y revocación. Los archivos entran en la cuota del propietario.
+- Compartición directa con usuarios locales; los permisos se verifican en el servidor.
+- Carpetas vacías persistentes, selección múltiple y descarga ZIP de hasta 50 archivos (máximo 512 MiB).
+- Vista previa de texto de hasta 256 KiB, escapada como texto incluso para HTML/JS; otros tipos requieren descarga.
+- Progreso de envío, copia de enlaces y navegación mejorada. El navegador puede requerir HTTPS para acceso al portapapeles.
+- Esquema SQLite ampliado sin borrar tablas existentes. Al restaurar desde papelera no se restauran permisos revocados.
+- Las solicitudes externas no sustituyen antivirus ni DLP. Configura límites de solicitudes en el proxy y evita registrar las URLs privadas. No hay reanudación de subidas; el progreso indica transferencia al servidor, no confirmación de persistencia.
 
 ## Novedades 0.3.0
 

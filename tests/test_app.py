@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("links","grants","members","files","groups","users","audit","attempts"):
+            for table in ("requests","folders","direct_grants","links","grants","members","files","groups","users","audit","attempts"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -62,6 +62,41 @@ class Tests(unittest.TestCase):
         self.assertEqual(alice.get("/admin/audit.csv").status_code,403)
         admin=self.login("admin")
         self.assertIn(b"upload",admin.get("/admin/audit.csv").data)
+
+    def test_direct_shares_preview_zip_folders(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        fid=self.upload(alice)
+        path="/files/"+fid
+        with connect() as db:
+            uid=db.execute("SELECT id FROM users WHERE username='bob'").fetchone()[0]
+        self.assertEqual(self.post(alice,"/folders",{"folder":"Empty"}).status_code,302)
+        self.assertIn(b"Empty",alice.get("/").data)
+        self.assertEqual(self.post(alice,"/folders/delete",{"folder":"Work"}).status_code,409)
+        self.assertEqual(bob.get(path+"/preview").status_code,403)
+        self.assertEqual(self.post(alice,path,{"action":"grant_user","uid":uid},path).status_code,302)
+        self.assertIn(b"hello world",bob.get(path+"/preview").data)
+        self.assertEqual(bob.get(path+"/download").data,b"hello world")
+        archive=self.post(bob,"/files/zip",{"fid":fid})
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(archive.data)) as z:
+            self.assertEqual(z.read("01-hello.txt"),b"hello world")
+        self.assertEqual(self.post(alice,path,{"action":"trash"},path).status_code,302)
+        self.assertEqual(self.post(alice,"/trash",{"action":"restore","fid":fid},"/trash").status_code,302)
+        self.assertEqual(bob.get(path+"/download").status_code,403)
+
+    def test_external_requests(self):
+        alice=self.login("alice")
+        self.assertEqual(self.post(alice,"/requests",{"action":"create","title":"Documents","folder":"Incoming","days":"2","limit":"1","password":"request-password-123"},"/requests").status_code,302)
+        with connect() as db:
+            token=db.execute("SELECT token FROM requests").fetchone()[0]
+        path="/r/"+token
+        self.assertEqual(self.post(self.c,path,{"password":"wrong","file":(io.BytesIO(b"x"),"no.txt")},path).status_code,403)
+        self.assertEqual(self.post(self.c,path,{"password":"request-password-123","file":(io.BytesIO(b"document"),"yes.txt")},path).status_code,200)
+        self.assertIn(b"yes.txt",alice.get("/").data)
+        self.assertNotIn(b"no.txt",alice.get("/").data)
+        self.assertEqual(self.post(alice,"/requests",{"action":"revoke","token":token},"/requests").status_code,302)
+        self.assertEqual(self.c.get(path).status_code,404)
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)

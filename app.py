@@ -9,6 +9,8 @@ import hashlib
 import csv
 import io
 import shutil
+import zipfile
+import tempfile
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -77,6 +79,22 @@ CREATE TABLE IF NOT EXISTS trash (
 CREATE INDEX IF NOT EXISTS files_owner_idx ON files(owner);
 CREATE INDEX IF NOT EXISTS links_file_idx ON links(file_id);
 CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS folders (
+ owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ path TEXT NOT NULL, PRIMARY KEY(owner,path)
+);
+CREATE TABLE IF NOT EXISTS direct_grants (
+ file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ PRIMARY KEY(file_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS requests (
+ token TEXT PRIMARY KEY, owner INTEGER NOT NULL REFERENCES users(id),
+ title TEXT NOT NULL, folder TEXT NOT NULL, expires INTEGER NOT NULL,
+ max_bytes INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0,
+ password TEXT
+);
+CREATE INDEX IF NOT EXISTS direct_grants_user_idx ON direct_grants(user_id);
 CREATE TABLE IF NOT EXISTS attempts (
  scope TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
  PRIMARY KEY(scope,bucket)
@@ -317,14 +335,16 @@ def home():
         WHERE NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
         AND (f.owner=? OR ?='admin' OR EXISTS (
           SELECT 1 FROM grants a JOIN members m ON m.group_id=a.group_id
-          WHERE a.file_id=f.id AND m.user_id=?)) ORDER BY f.created DESC
-    """,(uid,g.user["role"],uid)).fetchall()
+          WHERE a.file_id=f.id AND m.user_id=?) OR EXISTS (
+          SELECT 1 FROM direct_grants d WHERE d.file_id=f.id AND d.user_id=?)) ORDER BY f.created DESC
+    """,(uid,g.user["role"],uid,uid)).fetchall()
     used = db().execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (uid,)).fetchone()[0]
     query = request.args.get("q","")[:200].casefold()
     view = request.args.get("view","all")
     folder = request.args.get("folder")
     favorites = {r[0] for r in db().execute("SELECT file_id FROM favorites WHERE user_id=?",(uid,))}
-    folders = sorted({r["folder"] for r in rows if r["folder"]},key=str.casefold)
+    own_folders={r[0] for r in db().execute("SELECT path FROM folders WHERE owner=?",(uid,))}
+    folders = sorted(own_folders | {r["folder"] for r in rows if r["folder"]},key=str.casefold)
     if view == "favorites":
         rows = [r for r in rows if r["id"] in favorites]
     elif view == "mine":
@@ -348,34 +368,33 @@ def get_file(fid, manage=False):
         abort(404)
     if row["owner"] == g.user["id"] or g.user["role"] == "admin":
         return row
-    if not manage and db().execute("SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id WHERE a.file_id=? AND m.user_id=?", (fid,g.user["id"])).fetchone():
+    if not manage and db().execute("""SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id WHERE a.file_id=? AND m.user_id=?
+        UNION SELECT 1 FROM direct_grants WHERE file_id=? AND user_id=?""", (fid,g.user["id"],fid,g.user["id"])).fetchone():
         return row
     abort(403)
 
-@app.post("/upload")
-def upload():
-    auth()
-    uploads = request.files.getlist("file")
+def save_uploads(owner, folder, uploads, request_token=None):
     if not uploads or any(not up.filename for up in uploads) or len(uploads)>50:
         abort(400,"Selecciona entre 1 y 50 archivos")
-    folder = folder_valid(request.form.get("folder",""))
+    if shutil.disk_usage(FILES).free < 16*1024**2:
+        abort(503,"Espacio de disco insuficiente")
     names = [name_valid(up.filename) for up in uploads]
     staged = []
     total = 0
     committed = False
     try:
         for up,name in zip(uploads,names):
-            fid = secrets.token_hex(24)
-            path = FILES / fid
-            count = 0
+            fid=secrets.token_hex(24)
+            path=FILES/fid
+            count=0
             with path.open("xb") as out:
                 staged.append((fid,name,0))
                 while True:
-                    chunk = up.stream.read(1024*1024)
+                    chunk=up.stream.read(1024*1024)
                     if not chunk:
                         break
-                    count += len(chunk)
-                    total += len(chunk)
+                    count+=len(chunk)
+                    total+=len(chunk)
                     if total>MAX_BYTES:
                         abort(413)
                     out.write(chunk)
@@ -383,22 +402,153 @@ def upload():
                 os.fsync(out.fileno())
             staged[-1]=(fid,name,count)
         with tx() as conn:
-            current = conn.execute("SELECT quota,enabled,version FROM users WHERE id=?", (g.user["id"],)).fetchone()
-            used = conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (g.user["id"],)).fetchone()[0]
-            if not current or not current["enabled"] or current["version"] != g.user["version"]:
+            current=conn.execute("SELECT * FROM users WHERE id=?",(owner,)).fetchone()
+            if not current or not current["enabled"]:
                 abort(403)
+            if request_token:
+                req=conn.execute("SELECT * FROM requests WHERE token=? AND owner=?",(request_token,owner)).fetchone()
+                if not req or req["expires"]<=time.time():
+                    abort(404)
+                if req["received"]+total>req["max_bytes"]:
+                    abort(413,"Límite de la solicitud superado")
+                conn.execute("UPDATE requests SET received=received+? WHERE token=?",(total,request_token))
+            elif not g.user or current["version"]!=g.user["version"] or owner!=g.user["id"]:
+                abort(403)
+            used=conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?",(owner,)).fetchone()[0]
             if used+total>current["quota"]:
                 abort(413,"Cuota de almacenamiento superada")
+            if folder:
+                conn.execute("INSERT OR IGNORE INTO folders VALUES(?,?)",(owner,folder))
             for fid,name,count in staged:
-                conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",(fid,g.user["id"],name,folder,count,int(time.time())))
-                audit("upload",fid)
-        committed = True
+                conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",(fid,owner,name,folder,count,int(time.time())))
+                audit("request_upload" if request_token else "upload",fid,actor="external" if request_token else None)
+        committed=True
     finally:
         if not committed:
             for fid,_,_ in staged:
                 (FILES/fid).unlink(missing_ok=True)
-    flash(f"{len(staged)} archivo(s) subido(s).")
+    return len(staged)
+
+@app.post("/upload")
+def upload():
+    auth()
+    uploads = request.files.getlist("file")
+    folder=folder_valid(request.form.get("folder",""))
+    count=save_uploads(g.user["id"],folder,uploads)
+    flash(f"{count} archivo(s) subido(s).")
     return redirect(url_for("home"))
+
+@app.post("/folders")
+def folder_create():
+    auth()
+    folder=folder_valid(request.form.get("folder",""))
+    if not folder:
+        abort(400,"Escribe un nombre de carpeta")
+    with tx() as conn:
+        conn.execute("INSERT OR IGNORE INTO folders VALUES(?,?)",(g.user["id"],folder))
+        audit("folder_created",folder)
+    return redirect(url_for("home",folder=folder,view="mine"))
+
+@app.post("/folders/delete")
+def folder_delete():
+    auth()
+    folder=folder_valid(request.form.get("folder",""))
+    if not folder:
+        abort(400)
+    uid=g.user["id"]
+    with tx() as conn:
+        if conn.execute("SELECT 1 FROM files WHERE owner=? AND (folder=? OR substr(folder,1,length(?)+1)=?||'/')",(uid,folder,folder,folder)).fetchone():
+            abort(409,"La carpeta contiene archivos, incluidos los de la papelera")
+        if conn.execute("SELECT 1 FROM folders WHERE owner=? AND substr(path,1,length(?)+1)=?||'/'",(uid,folder,folder)).fetchone():
+            abort(409,"La carpeta contiene subcarpetas")
+        if conn.execute("SELECT 1 FROM requests WHERE owner=? AND folder=? AND expires>?",(uid,folder,int(time.time()))).fetchone():
+            abort(409,"Hay solicitudes de archivos activas para esta carpeta")
+        conn.execute("DELETE FROM folders WHERE owner=? AND path=?",(uid,folder))
+        audit("folder_removed",folder)
+    return redirect(url_for("home"))
+
+@app.route("/requests",methods=["GET","POST"])
+def requests_page():
+    auth()
+    if request.method=="POST":
+        action=request.form.get("action")
+        if action=="create":
+            title=name_valid(request.form.get("title",""),100)
+            folder=folder_valid(request.form.get("folder",""))
+            days=integer(request.form.get("days"),1,90)
+            limit=integer(request.form.get("limit"),1,1048576)*1024**2
+            password=request.form.get("password","")
+            if password and not password_valid(password):
+                abort(400,"Contraseña de 12 a 256 caracteres")
+            token=secrets.token_urlsafe(32)
+            with tx() as conn:
+                conn.execute("INSERT INTO requests(token,owner,title,folder,expires,max_bytes,password) VALUES(?,?,?,?,?,?,?)",(token,g.user["id"],title,folder,int(time.time())+days*86400,limit,generate_password_hash(password) if password else None))
+                audit("request_created",title)
+        elif action=="revoke":
+            with tx() as conn:
+                conn.execute("DELETE FROM requests WHERE token=? AND owner=?",(request.form.get("token",""),g.user["id"]))
+                audit("request_revoked")
+        else:
+            abort(400)
+        return redirect(url_for("requests_page"))
+    rows=db().execute("SELECT * FROM requests WHERE owner=? ORDER BY expires DESC",(g.user["id"],)).fetchall()
+    return render_template("page.html",page="requests",requests=rows)
+
+@app.route("/r/<token>",methods=["GET","POST"])
+def receive(token):
+    if len(token)>100:
+        abort(404)
+    req=db().execute("SELECT r.* FROM requests r JOIN users u ON u.id=r.owner WHERE token=? AND u.enabled=1",(token,)).fetchone()
+    if not req or req["expires"]<=time.time() or req["received"]>=req["max_bytes"]:
+        abort(404,"Solicitud no disponible")
+    if request.method=="POST":
+        rate("receive",20)
+        pw=request.form.get("password","")
+        if req["password"] and (len(pw)>256 or not check_password_hash(req["password"],pw)):
+            abort(403,"Contraseña incorrecta")
+        count=save_uploads(req["owner"],req["folder"],request.files.getlist("file"),token)
+        return render_template("page.html",page="received",count=count)
+    return render_template("page.html",page="receive",req=req)
+
+@app.get("/files/<fid>/preview")
+def preview(fid):
+    row=get_file(fid)
+    path=FILES/fid
+    if not path.is_file():
+        abort(404)
+    if row["size"]>256*1024 or Path(row["name"]).suffix.lower() not in (".txt",".md",".log",".csv",".json",".xml",".yaml",".yml",".ini",".conf",".py",".js",".html",".css",".sh"):
+        abort(415,"Vista previa disponible para texto de hasta 256 KiB")
+    with path.open("rb") as stream:
+        content=stream.read(256*1024+1)
+    if len(content)>256*1024:
+        abort(415)
+    return render_template("page.html",page="preview",file=row,content=content.decode("utf-8",errors="replace"))
+
+@app.post("/files/zip")
+def bundle():
+    auth()
+    ids=list(dict.fromkeys(request.form.getlist("fid")))
+    if not ids or len(ids)>50:
+        abort(400,"Selecciona entre 1 y 50 archivos")
+    rows=[get_file(fid) for fid in ids]
+    if sum(r["size"] for r in rows)>min(MAX_BYTES,512*1024**2):
+        abort(413,"ZIP limitado a 512 MiB o al límite de la instancia")
+    archive=tempfile.TemporaryFile()
+    try:
+        with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_STORED) as z:
+            for index,row in enumerate(rows,1):
+                name=f"{index:02d}-{row['name']}"
+                if not (FILES/row["id"]).is_file():
+                    abort(404)
+                z.write(FILES/row["id"],arcname=name)
+                audit("download_zip",row["id"])
+        archive.seek(0)
+        response=send_file(archive,mimetype="application/zip",as_attachment=True,download_name="OpenTransfer.zip")
+        response.call_on_close(archive.close)
+        return response
+    except BaseException:
+        archive.close()
+        raise
 
 @app.post("/files/<fid>/favorite")
 def favorite(fid):
@@ -479,6 +629,7 @@ def manage(fid):
                 conn.execute("INSERT OR IGNORE INTO trash VALUES(?,?)",(fid,int(time.time())))
                 conn.execute("DELETE FROM links WHERE file_id=?",(fid,))
                 conn.execute("DELETE FROM grants WHERE file_id=?",(fid,))
+                conn.execute("DELETE FROM direct_grants WHERE file_id=?",(fid,))
                 audit("file_trashed",fid)
             return redirect(url_for("trash_page"))
         elif action == "delete":
@@ -487,6 +638,16 @@ def manage(fid):
                 audit("file_deleted",fid)
             (FILES/fid).unlink(missing_ok=True)
             return redirect(url_for("home"))
+        elif action in ("grant_user","ungrant_user"):
+            uid=integer(request.form.get("uid"),1,2**31-1)
+            with tx() as conn:
+                if not conn.execute("SELECT 1 FROM users WHERE id=? AND enabled=1",(uid,)).fetchone():
+                    abort(404)
+                if action=="grant_user":
+                    conn.execute("INSERT OR IGNORE INTO direct_grants VALUES(?,?)",(fid,uid))
+                else:
+                    conn.execute("DELETE FROM direct_grants WHERE file_id=? AND user_id=?",(fid,uid))
+                audit(action,fid)
         elif action in ("grant","ungrant"):
             gid = integer(request.form.get("group"),1,2**31-1)
             with tx() as conn:
@@ -517,7 +678,9 @@ def manage(fid):
     groups = db().execute("SELECT * FROM groups ORDER BY name").fetchall()
     grants = {r[0] for r in db().execute("SELECT group_id FROM grants WHERE file_id=?", (fid,))}
     links = db().execute("SELECT * FROM links WHERE file_id=?", (fid,)).fetchall()
-    return render_template("page.html",page="manage",file=row,groups=groups,grants=grants,links=links)
+    recipients=db().execute("SELECT id,username FROM users WHERE enabled=1 AND id!=? ORDER BY username",(row["owner"],)).fetchall()
+    direct={r[0] for r in db().execute("SELECT user_id FROM direct_grants WHERE file_id=?",(fid,))}
+    return render_template("page.html",page="manage",file=row,groups=groups,grants=grants,links=links,recipients=recipients,direct=direct)
 
 @app.route("/s/<token>",methods=["GET","POST"])
 def shared(token):
@@ -660,6 +823,9 @@ def admin():
 @app.errorhandler(404)
 @app.errorhandler(413)
 @app.errorhandler(429)
+@app.errorhandler(409)
+@app.errorhandler(415)
+@app.errorhandler(503)
 def error(exc):
     return render_template("page.html",page="error",error=exc),exc.code
 
