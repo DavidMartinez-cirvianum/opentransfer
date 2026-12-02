@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0-rc.4
+- Native Linux CLI to create regular users interactively and list user accounts.
+- Password hashing, duplicate protection, default quota from policies and audit log.
+
+
 ## 1.5.0-rc.3
 - Bind MFA enrollment to its initiating authenticated session.
 - Recheck mandatory MFA policy during updates and add regression tests.

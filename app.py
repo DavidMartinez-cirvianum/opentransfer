@@ -1601,10 +1601,58 @@ def doctor():
     if check!="ok" or missing or orphans or size_mismatch or hash_mismatch or invalid_mfa or scanner_missing or admins<1 or free<16*1024**2:
         raise SystemExit(2)
 
+def cli_create_user():
+    """Create an ordinary OpenTransfer account from the native root-only wrapper."""
+    name=input("Nuevo usuario: ").strip().lower()
+    if not username_valid(name):
+        raise SystemExit("Usuario inválido. Usa 3-48 caracteres: letras, números, _, . o -.")
+    conn=connect()
+    try:
+        if conn.execute("SELECT 1 FROM users WHERE username=?",(name,)).fetchone():
+            raise SystemExit("Ya existe ese usuario. No se modificó nada.")
+        password=getpass("Contraseña (mínimo 12 caracteres): ")
+        if not password_valid(password) or password!=getpass("Repite contraseña: "):
+            raise SystemExit("La contraseña es inválida o no coincide.")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM users WHERE username=?",(name,)).fetchone():
+                raise SystemExit("El usuario ya existe; no se modificó nada.")
+            default=int(POLICY_DEFAULTS["default_quota_mib"])
+            setting=conn.execute("SELECT value FROM site_settings WHERE key='default_quota_mib'").fetchone()
+            if setting:
+                try:
+                    candidate=int(setting["value"])
+                    if 1<=candidate<=1048576:
+                        default=candidate
+                except ValueError:
+                    pass
+            conn.execute("INSERT INTO users(username,password,role,quota) VALUES(?,?,'user',?)",
+                         (name,generate_password_hash(password),default*1024**2))
+            conn.execute("INSERT INTO audit(actor,action,detail,at) VALUES('system-cli','user_created',?,?)",
+                         (name,int(time.time())))
+        print("Usuario creado: "+name+" (rol usuario, cuota "+str(default)+" MiB).")
+    finally:
+        conn.close()
+
+def cli_list_users():
+    conn=connect()
+    try:
+        for row in conn.execute("SELECT id,username,role,enabled,quota FROM users ORDER BY id"):
+            status="activo" if row["enabled"] else "bloqueado"
+            print(f"{row['id']:>4}  {row['username']:<25} {row['role']:<6} {status:<9} {row['quota']//1048576} MiB")
+    finally:
+        conn.close()
+
 def cli():
     init_db()
-    if len(sys.argv)!=2 or sys.argv[1] not in ("init","reset-admin","maintain","doctor"):
-        raise SystemExit("Usage: python app.py init | reset-admin | maintain | doctor")
+    if len(sys.argv)!=2 or sys.argv[1] not in ("init","reset-admin","maintain","doctor","create-user","list-users"):
+        raise SystemExit("Usage: python app.py init | reset-admin | maintain | doctor | create-user | list-users")
+    if sys.argv[1]=="create-user":
+        cli_create_user()
+        return
+    if sys.argv[1]=="list-users":
+        cli_list_users()
+        return
     if sys.argv[1]=="maintain":
         maintenance()
         return

@@ -385,6 +385,41 @@ class Tests(unittest.TestCase):
             db.execute("INSERT INTO site_settings VALUES('require_request_password','1')")
         self.assertEqual(self.c.get("/r/"+token).status_code,404)
 
+    def test_cli_create_user_and_list(self):
+        import contextlib
+        from unittest.mock import patch
+        from app import cli
+        output=io.StringIO()
+        with patch("sys.argv",["app.py","create-user"]),patch("builtins.input",return_value="new.worker"),patch("app.getpass",side_effect=["really-long-password-2026","really-long-password-2026"]),contextlib.redirect_stdout(output):
+            cli()
+        self.assertIn("new.worker",output.getvalue())
+        with connect() as db:
+            row=db.execute("SELECT password,role,quota FROM users WHERE username=?",
+                           ("new.worker",)).fetchone()
+            self.assertEqual(row["role"],"user")
+            self.assertNotEqual(row["password"],"really-long-password-2026")
+            self.assertTrue(row["quota"]>0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE actor='system-cli' AND action='user_created'").fetchone()[0],1)
+        with patch("sys.argv",["app.py","create-user"]),patch("builtins.input",return_value="new.worker"):
+            with self.assertRaises(SystemExit) as caught:cli()
+        self.assertIn("Ya existe",str(caught.exception))
+        output=io.StringIO()
+        with patch("sys.argv",["app.py","list-users"]),contextlib.redirect_stdout(output):
+            cli()
+        self.assertIn("new.worker",output.getvalue())
+        self.assertIn("admin",output.getvalue())
+
+    def test_cli_honors_default_quota(self):
+        from unittest.mock import patch
+        from app import cli
+        with connect() as db:
+            db.execute("INSERT INTO site_settings(key,value) VALUES('default_quota_mib','256')")
+        with patch("sys.argv",["app.py","create-user"]),patch("builtins.input",return_value="helpdesk"),patch("app.getpass",side_effect=["long-test-password-2026","long-test-password-2026"]):
+            cli()
+        with connect() as db:
+            row=db.execute("SELECT quota FROM users WHERE username='helpdesk'").fetchone()
+            self.assertEqual(row["quota"],256*1024*1024)
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)

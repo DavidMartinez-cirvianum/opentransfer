@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$(id -u)" == 0 ]] || { echo "Ejecuta con sudo."; exit 1; }
-[[ "$#" == 1 && "$1" =~ ^(reset-admin|maintain|doctor)$ ]] || { echo "Uso: sudo opentransfer-admin reset-admin|maintain|doctor"; exit 1; }
+[[ "$#" == 1 && "$1" =~ ^(reset-admin|maintain|doctor|create-user|list-users)$ ]] || { echo "Uso: sudo opentransfer-admin reset-admin|maintain|doctor|create-user|list-users"; exit 1; }
 set -a
 source /etc/opentransfer/instance.env
 set +a
