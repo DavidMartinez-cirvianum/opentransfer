@@ -110,3 +110,9 @@ El repositorio incluye `SECURITY.md`, `CHANGELOG.md`, una guía operativa y un c
 Administradores: `/admin/settings` contiene políticas persistentes en SQLite, auditadas y aplicadas por el servidor; exige reintroducir la contraseña. Pueden configurar MFA obligatorio, compartición, enlaces públicos, contraseña obligatoria, solicitudes externas, cuotas iniciales, duración de enlaces y límites de subida, además del nombre del espacio. El puerto, HTTPS y las claves continúan siendo configuración del servidor Linux.
 
 Cada usuario puede vincular Google Authenticator, Microsoft Authenticator o apps TOTP compatibles desde `/account` escaneando un QR generado localmente. Los códigos tienen 6 dígitos; no son notificaciones push.
+
+## Interfaz 0.6 — diseño de espacio de trabajo
+
+Nueva experiencia de navegación, inspirada en los principios de diseño de herramientas de escritura modernas: fondo cálido, tipografía serena, jerarquía clara, botones discretos, tarjetas y vistas adaptables. Incluye barras laterales, búsqueda, indicadores de cuota, vistas de permisos, centro de seguridad, formulario de MFA mediante QR local y panel de políticas. No depende de CDN, fuentes externas ni servicios de terceros.
+
+Tema claro y oscuro configurable por usuario en el navegador (localStorage). La aplicación no incorpora JavaScript remoto. La interfaz oculta acciones deshabilitadas cuando es posible; la autorización real se valida siempre en el backend.
