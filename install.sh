@@ -43,6 +43,7 @@ fi
 ensure_config() { grep -q "^$1=" "$CONFIG" || printf '%s=%s\n' "$1" "$2" >> "$CONFIG"; }
 ensure_config OT_SESSION_HOURS 8
 ensure_config OT_TRASH_DAYS 30
+ensure_config OT_AUDIT_RETENTION_DAYS 365
 ensure_config OT_TRUST_PROXY 0
 ensure_config OT_TRUSTED_HOSTS ""
 ensure_config OT_BACKUP_KEEP 7

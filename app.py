@@ -413,7 +413,7 @@ def login_user(row):
     with tx() as conn:
         conn.execute("DELETE FROM sessions WHERE expires<=?",(int(time.time()),))
         conn.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(sid),row["id"],int(time.time())+SESSION_HOURS*3600,row["version"]))
-        audit("login", actor=row["username"])
+        audit("login", request.remote_addr or "unknown", actor=row["username"])
     csrf()
     return redirect(url_for("home"))
 
@@ -459,7 +459,7 @@ def login():
     password = request.form.get("password","")
     row = db().execute("SELECT * FROM users WHERE username=? AND enabled=1", (name,)).fetchone()
     if not row or len(password)>256 or not check_password_hash(row["password"],password):
-        audit("login_failed", actor=name[:48] or "anonymous")
+        audit("login_failed",request.remote_addr or "unknown",actor=name[:48] or "anonymous")
         flash("Credenciales incorrectas.")
         return redirect(url_for("login"))
     if row["totp"]:
@@ -491,6 +491,7 @@ def mfa_login():
             code_hash=recovery_hash(row["id"],code)
             recovery=conn.execute("SELECT 1 FROM recovery_codes WHERE user_id=? AND code_hash=?",(row["id"],code_hash)).fetchone()
             if not recovery:
+                audit("mfa_failed",request.remote_addr or "unknown",actor=row["username"])
                 flash("Código inválido o ya utilizado.")
                 return redirect(url_for("mfa_login"))
             conn.execute("DELETE FROM recovery_codes WHERE user_id=? AND code_hash=?",(row["id"],code_hash))
@@ -1215,6 +1216,7 @@ def account():
             abort(403,"Contraseña incorrecta")
         action = request.form.get("action")
         if action == "logout_all":
+            audit("sessions_revoked")
             db().execute("UPDATE users SET version=version+1 WHERE id=?",(g.user["id"],))
             revoke_current()
             session.clear()
@@ -1224,6 +1226,7 @@ def account():
             if not password_valid(new):
                 abort(400,"Usa entre 12 y 256 caracteres")
             db().execute("UPDATE users SET password=?,version=version+1 WHERE id=?", (generate_password_hash(new),g.user["id"]))
+            audit("password_changed")
             session.clear()
             return redirect(url_for("login"))
         if action == "mfa_start":
@@ -1277,7 +1280,8 @@ def account():
         return redirect(url_for("account"))
     pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
     enroll=reveal_totp(pending["secret"]) if pending else None
-    return render_template("page.html",page="account",enroll=enroll)
+    recent=db().execute("SELECT at,action,detail FROM audit WHERE actor=? ORDER BY id DESC LIMIT 25",(g.user["username"],)).fetchall()
+    return render_template("page.html",page="account",enroll=enroll,recent=recent)
 
 @app.route("/admin/settings",methods=["GET","POST"])
 def admin_settings():
@@ -1320,7 +1324,7 @@ def admin():
                         abort(400,"Usuario, contraseña o rol inválido")
                     conn.execute("INSERT INTO users(username,password,role,quota) VALUES(?,?,?,?)",(name,generate_password_hash(pw),role,quota))
                     audit("user_created",name)
-                elif action in ("toggle","quota","reset"):
+                elif action in ("toggle","quota","reset","role","sessions"):
                     uid = integer(request.form.get("uid"),1,2**31-1)
                     row = conn.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
                     if not row:
@@ -1331,6 +1335,26 @@ def admin():
                         if row["role"]=="admin" and row["enabled"] and conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0] <= 1:
                             abort(409,"Debe existir al menos un administrador activo")
                         conn.execute("UPDATE users SET enabled=1-enabled,version=version+1 WHERE id=?",(uid,))
+                    elif action == "role":
+                        new_role=request.form.get("role")
+                        password=request.form.get("current_password","")
+                        if uid==g.user["id"]:
+                            abort(400,"No puedes modificar tu propio rol.")
+                        if new_role not in ("admin","user"):
+                            abort(400,"Rol desconocido.")
+                        if len(password)>256 or not check_password_hash(g.user["password"],password):
+                            abort(403,"Confirma tu contraseña para cambiar el rol.")
+                        if row["role"]=="admin" and new_role=="user" and row["enabled"] and conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]<=1:
+                            abort(409,"Debe existir al menos un administrador activo.")
+                        conn.execute("UPDATE users SET role=?,version=version+1 WHERE id=?",(new_role,uid))
+                        conn.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
+                        audit("role_changed",f"{row['username']}:{row['role']}->{new_role}")
+                    elif action == "sessions":
+                        if uid==g.user["id"]:
+                            abort(400,"Cierra tus sesiones desde Mi seguridad.")
+                        conn.execute("UPDATE users SET version=version+1 WHERE id=?",(uid,))
+                        conn.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
+                        audit("user_sessions_revoked",row["username"])
                     elif action == "reset":
                         if uid == g.user["id"]:
                             abort(400,"Usa tu perfil")
@@ -1404,6 +1428,8 @@ def maintenance():
         conn.execute("DELETE FROM links WHERE expires<=?",(now,))
         conn.execute("DELETE FROM requests WHERE expires<=?",(now,))
         conn.execute("DELETE FROM attempts WHERE bucket<?",(now//300-2,))
+        audit_days=max(30,min(3650,int(os.environ.get("OT_AUDIT_RETENTION_DAYS","365"))))
+        conn.execute("DELETE FROM audit WHERE at<?",(now-audit_days*86400,))
         conn.execute("DELETE FROM mfa_enrollments WHERE expires<=?",(now,))
         expired_uploads=[r[0] for r in conn.execute("SELECT id FROM upload_sessions WHERE expires<=?",(now,))]
         conn.execute("DELETE FROM upload_sessions WHERE expires<=?",(now,))

@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.4 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.5 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -151,3 +151,7 @@ sudo opentransfer-restore --apply /var/backups/opentransfer/ARCHIVO.tar.gz --con
 ```
 
 La restauración **no es automática**: requiere confirmación explícita, valida rutas y tipos de entradas del tar, extrae primero a una ubicación temporal, detiene el servicio, conserva los directorios anteriores para rollback local y verifica `doctor` al reiniciar. Restaurar sobreescribe la configuración y los datos actuales con los del backup, incluyendo las claves de MFA y los secretos de sesión; úsalo primero en staging. No restaures archivos de origen no confiable.
+
+## Administración reforzada (rc.5)
+
+Administración permite cambiar el rol de un usuario entre usuario y administrador con confirmación de contraseña (nunca el rol propio) y revocar sus sesiones. Los cambios de rol invalidan sesiones existentes. En «Mi seguridad» se muestra actividad reciente (últimos 25 eventos propios, incluidos IP de login); los registros de auditoría se conservan por defecto 365 días, configurable solo por root mediante `OT_AUDIT_RETENTION_DAYS` (mínimo 30).

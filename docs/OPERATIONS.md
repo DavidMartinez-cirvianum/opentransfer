@@ -55,3 +55,7 @@ No pierdas `OT_MFA_KEY`: queda en `/etc/opentransfer/instance.env` y entra en el
 ## Prueba real de restauración
 
 `sudo opentransfer-restore --verify ruta.tar.gz` solo valida el archivo y sus rutas. `sudo opentransfer-restore --apply ruta.tar.gz --confirm-overwrite` restaura únicamente tras confirmación explícita, deja los directorios previos como `*.before-restore-...` y hace un diagnóstico del servicio. No usar con NAS externo sin instantánea coordinada y plan de recuperación. Tras verificar una restauración, elimina las carpetas previas solo manualmente.
+
+## Registros de seguridad y privacidad
+
+Los inicios de sesión registran dirección IP; protege el acceso a la auditoría y define una política de privacidad apropiada. La política root-owned `OT_AUDIT_RETENTION_DAYS` establece la retención (30-3650 días, 365 por defecto). Su contenido no es inmutable; para entornos regulados usa exportación centralizada a un sistema externo con integridad y retención auditables.

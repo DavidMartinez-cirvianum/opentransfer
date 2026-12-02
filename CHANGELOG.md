@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.0-rc.5 — V1 release candidate
+- Inherited file/folder ACL (viewer/editor/manager) and permission tests.
+- Fail-closed optional ClamAV scanning and SHA-256 integrity.
+- Encrypted MFA keys and server-side QR enrollment.
+- Resumable authenticated chunk uploads with quota reservations.
+- Verified native backups and explicit restore with rollback.
+- Role changes and session revocation from administration; personal security history.
+
+
 ## 0.5.0 — Launch hardening
 
 - One-use MFA recovery codes and recovery-code regeneration.

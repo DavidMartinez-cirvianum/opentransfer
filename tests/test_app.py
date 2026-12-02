@@ -276,6 +276,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.post(alice,"/uploads/"+sid+"/cancel",{}).status_code,200)
         self.assertEqual(self.post(alice,"/uploads/start",{"filename":"two.bin","size":"3"}).status_code,200)
 
+    def test_admin_role_changes_revoke_sessions(self):
+        admin=self.login("admin")
+        bob=self.login("bob")
+        uid=3
+        self.assertEqual(self.post(admin,"/admin",{"action":"role","uid":uid,"role":"admin","current_password":"bad"},"/admin").status_code,403)
+        self.assertEqual(self.post(admin,"/admin",{"action":"role","uid":1,"role":"user","current_password":"test-password-123"},"/admin").status_code,400)
+        self.assertEqual(self.post(admin,"/admin",{"action":"role","uid":uid,"role":"admin","current_password":"test-password-123"},"/admin").status_code,302)
+        self.assertEqual(bob.get("/admin").status_code,401)
+        promoted=self.login("bob")
+        self.assertEqual(promoted.get("/admin").status_code,200)
+        self.assertEqual(self.post(admin,"/admin",{"action":"sessions","uid":uid},"/admin").status_code,302)
+        self.assertEqual(promoted.get("/admin").status_code,401)
+        self.assertEqual(self.post(admin,"/admin",{"action":"role","uid":uid,"role":"user","current_password":"test-password-123"},"/admin").status_code,302)
+        again=self.login("bob")
+        self.assertEqual(again.get("/admin").status_code,403)
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)
