@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ "$(id -u)" == 0 ]] || { echo "Ejecuta con sudo."; exit 1; }
+exec /usr/bin/python3 /opt/opentransfer/current/restore_backup.py "$@"

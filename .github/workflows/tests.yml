@@ -11,10 +11,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -m compileall -q app.py
+      - run: python -m compileall -q app.py restore_backup.py
       - run: python -m unittest discover -s tests -v
       - run: python -m pip install pip-audit && pip-audit -r requirements.txt
-      - run: bash -n install.sh backup.sh install-docker.sh backup-docker.sh setup-https.sh enable-antivirus.sh deploy/opentransfer-admin
+      - run: bash -n install.sh backup.sh install-docker.sh backup-docker.sh setup-https.sh enable-antivirus.sh deploy/opentransfer-admin deploy/opentransfer-restore
       - run: docker build -t opentransfer:test .
   native:
     runs-on: ubuntu-latest
@@ -38,6 +38,14 @@ jobs:
           sudo systemctl is-active --quiet opentransfer-maintenance.timer
           sudo systemctl is-active --quiet opentransfer-backup.timer
           sudo test -x /usr/local/sbin/opentransfer-backup
+      - name: Verify and restore backup (isolated CI VM)
+        run: |
+          backup="$(sudo find /var/backups/opentransfer -name 'opentransfer-*.tar.gz' | head -n 1)"
+          sudo opentransfer-restore --verify "$backup"
+          sudo touch /var/lib/opentransfer/files/restore-test-marker
+          sudo opentransfer-restore --apply "$backup" --confirm-overwrite
+          sudo test ! -f /var/lib/opentransfer/files/restore-test-marker
+          sudo opentransfer-admin doctor
       - name: Diagnostics
         if: failure()
         run: sudo journalctl -u opentransfer --no-pager -n 100

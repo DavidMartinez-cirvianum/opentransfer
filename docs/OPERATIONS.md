@@ -51,3 +51,7 @@ El timer `opentransfer-backup.timer` realiza backups consistentes y retenidos. C
 ## Protección de claves TOTP
 
 No pierdas `OT_MFA_KEY`: queda en `/etc/opentransfer/instance.env` y entra en el backup consistente. Es independiente del secreto Flask en nuevas instalaciones nativas. Nunca copies claves de producción a tickets de soporte. `doctor` informa si alguna clave TOTP cifrada no puede descifrarse. La rotación de `OT_MFA_KEY` requiere re-cifrar todos los registros antes de cambiarla; no se hace automáticamente.
+
+## Prueba real de restauración
+
+`sudo opentransfer-restore --verify ruta.tar.gz` solo valida el archivo y sus rutas. `sudo opentransfer-restore --apply ruta.tar.gz --confirm-overwrite` restaura únicamente tras confirmación explícita, deja los directorios previos como `*.before-restore-...` y hace un diagnóstico del servicio. No usar con NAS externo sin instantánea coordinada y plan de recuperación. Tras verificar una restauración, elimina las carpetas previas solo manualmente.
