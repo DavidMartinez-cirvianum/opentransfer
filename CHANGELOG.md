@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0-rc.1
+- Individual session management and revocation.
+- Mandatory MFA cannot be disabled by the user.
+- Existing passwordless requests blocked by policy.
+- Explicit file ACLs revoked on trash; permanent deletion restricted.
+- Manage links shown for authorized editors and managers.
+
+
 ## 1.0.0-rc.6
 - Automated native deployment checks: service, backups, TLS/proxy, MFA and antivirus.
 - Browser storage fallback and empty-file handling for resumable transfers.

@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("upload_sessions","mfa_enrollments","recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
+            for table in ("session_details","upload_sessions","mfa_enrollments","recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -300,6 +300,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(caught.exception.code,2)
         orphan.unlink()
         doctor()
+
+    def test_individual_session_revocation(self):
+        alice=self.login("alice")
+        other=self.login("alice")
+        bob=self.login("bob")
+        from app import digest
+        with other.session_transaction() as sess:
+            target=digest(sess["sid"])
+        with bob.session_transaction() as sess:
+            foreign=digest(sess["sid"])
+        self.assertIn(b"Otra sesi",alice.get("/account").data)
+        self.assertEqual(self.post(alice,"/account",{"action":"revoke_session","session_id":foreign,"current":"test-password-123"},"/account").status_code,404)
+        self.assertEqual(self.post(alice,"/account",{"action":"revoke_session","session_id":target,"current":"wrong"},"/account").status_code,403)
+        self.assertEqual(self.post(alice,"/account",{"action":"revoke_session","session_id":target,"current":"test-password-123"},"/account").status_code,302)
+        self.assertEqual(other.get("/account").status_code,401)
+        self.assertEqual(alice.get("/account").status_code,200)
+        self.assertEqual(bob.get("/account").status_code,200)
+
+    def test_trash_removes_explicit_acl_and_manager_cannot_purge(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        fid=self.upload(alice)
+        p="/files/"+fid
+        self.assertEqual(self.post(alice,p,{"action":"set_file_role","subject":"user","subject_id":"3","role":"manager"},p).status_code,302)
+        self.assertIn(b"Gestionar",bob.get("/").data)
+        self.assertEqual(self.post(bob,p,{"action":"delete"},p).status_code,403)
+        self.assertEqual(self.post(bob,p,{"action":"trash"},p).status_code,302)
+        self.assertEqual(self.post(alice,"/trash",{"action":"restore","fid":fid},"/trash").status_code,302)
+        self.assertEqual(bob.get(p+"/download").status_code,403)
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)

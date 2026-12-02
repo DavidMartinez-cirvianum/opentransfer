@@ -1,6 +1,6 @@
 # OpenTransfer
 
-**Secure file workspace · Linux nativo · V1 Release Candidate `1.0.0-rc.6`**
+**Secure file workspace · Linux nativo · V1 Release Candidate `1.5.0-rc.1`**
 
 OpenTransfer permite subir, recibir, gestionar y compartir archivos desde un servidor propio. La interfaz incluye barra lateral, carpetas, buscador, administración, políticas de seguridad, tema claro/oscuro y navegación móvil.
 
@@ -110,3 +110,7 @@ GitHub Actions ejecuta tests, auditoría de dependencias, CodeQL, sintaxis Pytho
 Esta versión no incluye passkeys/WebAuthn, avisos push de Google Authenticator, alertas SMTP, LDAP/AD/OIDC, API pública estable, cifrado E2EE, S3 nativo, edición colaborativa, versionado, alta disponibilidad ni antivirus activo por defecto. TOTP genera códigos, no notificaciones push. Las cuotas no impiden todo consumo temporal de disco en cargas concurrentes. La subida reanudable requiere sesión autenticada y volver a seleccionar el archivo en el mismo navegador.
 
 **Antes de comercializar:** realiza un pentest independiente, revisión RGPD y contratos, elige licencia y política de soporte, configura monitorización externa, backups off-site y DNS/TLS en un servidor real. Ver [Modelo de seguridad](docs/SECURITY_MODEL.md), [Operaciones](docs/OPERATIONS.md) y [Puerta de lanzamiento](docs/V1_RELEASE_GATE.md).
+
+## Cambios 1.5
+
+Sesiones individuales con fecha, IP y navegador, revocación por sesión con contraseña y aislamiento por usuario. El MFA obligatorio no se puede desactivar desde la cuenta. Las solicitudes antiguas sin contraseña se bloquean al exigir contraseña. Los gestores no pueden borrar definitivamente archivos ajenos; los permisos explícitos se eliminan al enviar a papelera. Las ACL heredadas vuelven a aplicarse al restaurar.

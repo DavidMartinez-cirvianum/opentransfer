@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS sessions (
  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
  expires INTEGER NOT NULL, version INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_details (
+ token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
+ created INTEGER NOT NULL, ip TEXT NOT NULL, agent TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS favorites (
  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
  file_id TEXT REFERENCES files(id) ON DELETE CASCADE, PRIMARY KEY(user_id,file_id)
@@ -413,6 +417,7 @@ def login_user(row):
     with tx() as conn:
         conn.execute("DELETE FROM sessions WHERE expires<=?",(int(time.time()),))
         conn.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(sid),row["id"],int(time.time())+SESSION_HOURS*3600,row["version"]))
+        conn.execute("INSERT INTO session_details VALUES(?,?,?,?)",(digest(sid),int(time.time()),(request.remote_addr or "unknown")[:80],request.user_agent.string[:250]))
         audit("login", request.remote_addr or "unknown", actor=row["username"])
     csrf()
     return redirect(url_for("home"))
@@ -556,7 +561,9 @@ def home():
         rows.sort(key=lambda r:r["size"],reverse=True)
     total=len(rows)
     p=integer(request.args.get("p","1"),1,1000000)
-    return render_template("page.html",page="home",files=rows[(p-1)*50:p*50],used=used,query=query,view=view,folder=folder,folders=folders,favorites=favorites,sort=sort,p=p,total=total)
+    visible=rows[(p-1)*50:p*50]
+    editable={r["id"] for r in visible if FILE_ROLES[file_role(r)]>=FILE_ROLES["editor"]}
+    return render_template("page.html",page="home",files=visible,used=used,query=query,view=view,folder=folder,folders=folders,favorites=favorites,sort=sort,p=p,total=total,editable=editable)
 
 
 FILE_ROLES = {"none":0,"viewer":1,"editor":2,"manager":3,"owner":4}
@@ -933,7 +940,7 @@ def receive(token):
     if len(token)>100:
         abort(404)
     req=db().execute("SELECT r.* FROM requests r JOIN users u ON u.id=r.owner WHERE token=? AND u.enabled=1",(token,)).fetchone()
-    if not req or req["expires"]<=time.time() or req["received"]>=req["max_bytes"]:
+    if not req or req["expires"]<=time.time() or req["received"]>=req["max_bytes"] or (policy("require_request_password") and not req["password"]):
         abort(404,"Solicitud no disponible")
     if request.method=="POST":
         rate("receive",20)
@@ -1054,8 +1061,11 @@ def manage(fid):
         action = request.form.get("action")
         if action in ("rename",):
             require_file(row,"edit")
-        elif action in ("trash","delete"):
+        elif action == "trash":
             require_file(row,"delete")
+        elif action == "delete":
+            if file_role(row)!="owner":
+                abort(403,"Solo el propietario o un administrador autorizado puede borrar definitivamente.")
         elif action in ("grant_user","ungrant_user","grant","ungrant","share","revoke","set_file_role","remove_file_role"):
             require_file(row,"share")
         if action == "rename":
@@ -1072,6 +1082,8 @@ def manage(fid):
                 conn.execute("DELETE FROM links WHERE file_id=?",(fid,))
                 conn.execute("DELETE FROM grants WHERE file_id=?",(fid,))
                 conn.execute("DELETE FROM direct_grants WHERE file_id=?",(fid,))
+                conn.execute("DELETE FROM file_acl WHERE file_id=?",(fid,))
+                conn.execute("DELETE FROM group_file_acl WHERE file_id=?",(fid,))
                 audit("file_trashed",fid)
             return redirect(url_for("trash_page"))
         elif action == "delete":
@@ -1215,6 +1227,20 @@ def account():
         if not check_password_hash(g.user["password"],request.form.get("current","")[:257]):
             abort(403,"Contraseña incorrecta")
         action = request.form.get("action")
+        if action == "revoke_session":
+            token_hash=request.form.get("session_id","")
+            if not re.fullmatch(r"[a-f0-9]{64}",token_hash):
+                abort(400)
+            with tx() as conn:
+                result=conn.execute("DELETE FROM sessions WHERE token_hash=? AND user_id=?",(token_hash,g.user["id"]))
+                if not result.rowcount:
+                    abort(404)
+                audit("session_revoked")
+            if token_hash==digest(session.get("sid","")):
+                session.clear()
+                return redirect(url_for("login"))
+            flash("Sesión revocada.")
+            return redirect(url_for("account"))
         if action == "logout_all":
             audit("sessions_revoked")
             db().execute("UPDATE users SET version=version+1 WHERE id=?",(g.user["id"],))
@@ -1266,6 +1292,8 @@ def account():
                 audit("mfa_recovery_regenerated")
             return render_template("page.html",page="mfa_recovery",codes=codes)
         elif action == "mfa_disable":
+            if policy("require_mfa") or (g.user["role"]=="admin" and policy("require_admin_mfa")):
+                abort(403,"La política de seguridad exige mantener MFA activo.")
             step = totp_step(g.user["totp"],request.form.get("code","")) if g.user["totp"] else None
             if step is None or step <= g.user["last_totp"]:
                 abort(403,"Código inválido o reutilizado")
@@ -1281,7 +1309,11 @@ def account():
     pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
     enroll=reveal_totp(pending["secret"]) if pending else None
     recent=db().execute("SELECT at,action,detail FROM audit WHERE actor=? ORDER BY id DESC LIMIT 25",(g.user["username"],)).fetchall()
-    return render_template("page.html",page="account",enroll=enroll,recent=recent)
+    active_sessions=db().execute("""SELECT s.token_hash,s.expires,d.created,d.ip,d.agent
+        FROM sessions s LEFT JOIN session_details d ON d.token_hash=s.token_hash
+        WHERE s.user_id=? AND s.version=? AND s.expires>? ORDER BY d.created DESC""",
+        (g.user["id"],g.user["version"],int(time.time()))).fetchall()
+    return render_template("page.html",page="account",enroll=enroll,recent=recent,active_sessions=active_sessions,current_session=digest(session.get("sid","")))
 
 @app.route("/admin/settings",methods=["GET","POST"])
 def admin_settings():
@@ -1363,6 +1395,7 @@ def admin():
                             abort(400,"Contraseña inválida")
                         conn.execute("UPDATE users SET password=?,totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(generate_password_hash(pw),uid))
                         conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(uid,))
+                        conn.execute("DELETE FROM mfa_enrollments WHERE user_id=?",(uid,))
                     else:
                         conn.execute("UPDATE users SET quota=? WHERE id=?",(integer(request.form.get("quota"),1,1048576)*1024**2,uid))
                     audit(action,row["username"])
