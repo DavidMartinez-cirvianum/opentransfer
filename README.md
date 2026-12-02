@@ -116,3 +116,7 @@ Esta versión no incluye passkeys/WebAuthn, avisos push de Google Authenticator,
 Sesiones individuales con fecha, IP y navegador, revocación por sesión con contraseña y aislamiento por usuario. El MFA obligatorio no se puede desactivar desde la cuenta. Las solicitudes antiguas sin contraseña se bloquean al exigir contraseña. Los gestores no pueden borrar definitivamente archivos ajenos; los permisos explícitos se eliminan al enviar a papelera. Las ACL heredadas vuelven a aplicarse al restaurar.
 
 El centro `/transfers` reúne subidas pendientes, cuota reservada, enlaces y solicitudes propios. Permite cancelar cargas aunque se bloqueen nuevas subidas y revocar enlaces propios. Los gestores de archivos ajenos conservan la gestión desde la ficha individual.
+
+### Avisos privados (1.5 RC2)
+
+La bandeja Avisos registra inicios de sesión, revocaciones, cambios de contraseña, MFA y roles. Cada cuenta puede consultar y marcar únicamente sus propios avisos. Retención de 90 días y 200 eventos por usuario; no envía correo ni push.

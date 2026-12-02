@@ -350,6 +350,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.post(alice,"/uploads/"+sid+"/cancel",{"return_to":"transfers"},"/transfers").status_code,302)
         with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM upload_sessions").fetchone()[0],0)
 
+    def test_private_security_notices(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        with connect() as db:
+            nid=db.execute("SELECT id FROM security_notices WHERE user_id=2 ORDER BY id DESC").fetchone()[0]
+        self.assertIn(b"Inicio de sesi",alice.get("/notifications").data)
+        self.assertEqual(self.post(bob,"/notifications",{"action":"read","id":nid},"/notifications").status_code,302)
+        with connect() as db:self.assertEqual(db.execute("SELECT seen FROM security_notices WHERE id=?",(nid,)).fetchone()[0],0)
+        self.assertEqual(self.post(alice,"/notifications",{"action":"read_all"},"/notifications").status_code,302)
+        with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM security_notices WHERE user_id=2 AND seen=0").fetchone()[0],0)
+        self.assertEqual(self.c.get("/notifications").status_code,401)
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)

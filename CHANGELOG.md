@@ -1,6 +1,11 @@
 # Changelog
 
 ## 1.5.0-rc.2
+- Private in-app security notices and per-account read state.
+- Atomic TOTP recovery and MFA disabling checks.
+
+
+## 1.5.0-rc.2
 - Unified transfer center with quota reservations and link revocation.
 - Cancel pending uploads even when new uploads are disabled.
 - Recheck active session during chunk writes and clean revoked session records.

@@ -63,6 +63,7 @@
     {% endif %}
     <div class="nav-caption nav-caption-split">Cuenta y administración</div>
     <nav class="side-nav" aria-label="Configuración">
+      <a class="{{'active' if page=='notifications' else ''}}" href="/notifications"><svg class="icon"><use href="#i-activity"/></svg> Avisos{% if unread_notices %}<span class="notice-count">{{unread_notices}}</span>{% endif %}</a>
       <a class="{{'active' if page=='account' else ''}}" href="/account"><svg class="icon"><use href="#i-shield"/></svg> Mi seguridad {% if user.totp %}<span class="tiny-ok">✓</span>{% endif %}</a>
       {% if user.role=='admin' %}
       <a class="{{'active' if page=='admin' else ''}}" href="/admin"><svg class="icon"><use href="#i-users"/></svg> Administración</a>
@@ -207,6 +208,9 @@
       </div></div>
 
       {% if recent is defined %}<section class="panel"><div class="panel-heading"><div><h2>Actividad reciente de tu cuenta</h2><p>Inicios de sesión, cambios de contraseña y eventos de seguridad.</p></div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Fecha</th><th>Evento</th><th>Detalle</th></tr></thead><tbody>{% for event in recent %}<tr><td>{{fmt(event.at)}}</td><td>{{event.action}}</td><td class="muted">{{event.detail}}</td></tr>{% else %}<tr><td colspan="3">No hay actividad registrada.</td></tr>{% endfor %}</tbody></table></div></section>{% endif %}
+      {% elif page=='notifications' %}
+      <div class="page-header"><div><p class="eyebrow">CENTRO DE ACTIVIDAD</p><h1>Avisos de seguridad<span class="accent-mark">.</span></h1><p class="lead">Inicios de sesión, cambios de credenciales, roles y recuperación de cuenta.</p></div><form method="post"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="action" value="read_all"><button class="btn btn-soft">Marcar todo como leído</button></form></div>
+      <section class="panel">{% for n in notices %}<article class="permission-line {{'notice-unread' if not n.seen}}"><div><strong>{{{'login':'Inicio de sesión','password_changed':'Contraseña modificada','mfa_enabled':'MFA activado','mfa_disabled':'MFA desactivado','mfa_recovery_used':'Código de recuperación utilizado','mfa_recovery_regenerated':'Códigos de recuperación regenerados','session_revoked':'Sesión revocada','sessions_revoked':'Sesiones cerradas','sessions_revoked_by_admin':'Sesiones revocadas por administración','role_changed':'Rol modificado','credentials_reset':'Credenciales restablecidas'}.get(n.event,n.event)}}</strong><div class="muted">{{fmt(n.created)}} {{n.detail}}</div></div>{% if not n.seen %}<form method="post"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="action" value="read"><input type="hidden" name="id" value="{{n.id}}"><button class="btn btn-soft btn-compact">Marcar leído</button></form>{% endif %}</article>{% else %}<p class="muted">No hay avisos.</p>{% endfor %}</section>
       {% elif page=='mfa_recovery' %}
       <div class="page-header"><div><p class="eyebrow">PROTECCIÓN DE LA CUENTA</p><h1>Guarda tus códigos de recuperación</h1><p class="lead">Cada código se puede utilizar una sola vez. No volverán a mostrarse.</p></div></div><section class="panel recovery-panel"><div class="notice-warning">Guarda estos códigos fuera de OpenTransfer. No los compartas ni hagas una captura en un dispositivo compartido.</div><div class="recovery-grid">{% for code in codes %}<code>{{code}}</code>{% endfor %}</div><a class="btn btn-primary" href="/login">Volver a iniciar sesión</a></section>
 

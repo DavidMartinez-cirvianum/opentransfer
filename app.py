@@ -107,6 +107,13 @@ CREATE TABLE IF NOT EXISTS session_details (
  token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
  created INTEGER NOT NULL, ip TEXT NOT NULL, agent TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS security_notices (
+ id INTEGER PRIMARY KEY,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ event TEXT NOT NULL, detail TEXT NOT NULL, created INTEGER NOT NULL,
+ seen INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS notices_user_idx ON security_notices(user_id,seen,id);
 CREATE TABLE IF NOT EXISTS favorites (
  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
  file_id TEXT REFERENCES files(id) ON DELETE CASCADE, PRIMARY KEY(user_id,file_id)
@@ -235,6 +242,12 @@ def audit(action, detail="", actor=None):
                  (actor or (g.user["username"] if g.get("user") else "anonymous"),
                   action, detail, int(time.time())))
 
+def notify(conn, uid, event, detail=""):
+    conn.execute("INSERT INTO security_notices(user_id,event,detail,created) VALUES(?,?,?,?)",
+                 (uid,event,detail[:512],int(time.time())))
+    conn.execute("""DELETE FROM security_notices WHERE user_id=? AND id NOT IN
+                 (SELECT id FROM security_notices WHERE user_id=? ORDER BY id DESC LIMIT 200)""",(uid,uid))
+
 def rate(scope, limit, identity=None):
     bucket = int(time.time()) // 300
     key = scope + ":" + (identity if identity is not None else (request.remote_addr or "unknown"))
@@ -252,7 +265,10 @@ def csrf():
 
 @app.context_processor
 def common():
-    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt, "version": APP_VERSION,"policies":policies()}
+    unread=0
+    if g.get("user"):
+        unread=db().execute("SELECT COUNT(*) FROM security_notices WHERE user_id=? AND seen=0",(g.user["id"],)).fetchone()[0]
+    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt, "version": APP_VERSION,"policies":policies(),"unread_notices":unread}
 
 @app.before_request
 def guard():
@@ -418,6 +434,7 @@ def login_user(row):
         conn.execute("DELETE FROM sessions WHERE expires<=?",(int(time.time()),))
         conn.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(sid),row["id"],int(time.time())+SESSION_HOURS*3600,row["version"]))
         conn.execute("INSERT INTO session_details VALUES(?,?,?,?)",(digest(sid),int(time.time()),(request.remote_addr or "unknown")[:80],request.user_agent.string[:250]))
+        notify(conn,row["id"],"login",(request.remote_addr or "unknown")[:80])
         audit("login", request.remote_addr or "unknown", actor=row["username"])
     csrf()
     return redirect(url_for("home"))
@@ -501,6 +518,7 @@ def mfa_login():
                 return redirect(url_for("mfa_login"))
             conn.execute("DELETE FROM recovery_codes WHERE user_id=? AND code_hash=?",(row["id"],code_hash))
             conn.execute("INSERT INTO audit(actor,action,detail,at) VALUES(?,?,?,?)",(row["username"],"mfa_recovery_used","",int(time.time())))
+            notify(conn,row["id"],"mfa_recovery_used")
     return login_user(row)
 
 @app.post("/logout")
@@ -1250,6 +1268,22 @@ def mfa_qr():
     qr.make_image(image_factory=SvgPathImage).save(stream)
     return Response(stream.getvalue(),mimetype="image/svg+xml")
 
+@app.route("/notifications",methods=["GET","POST"])
+def notifications():
+    auth()
+    if request.method=="POST":
+        action=request.form.get("action")
+        if action=="read_all":
+            db().execute("UPDATE security_notices SET seen=1 WHERE user_id=?",(g.user["id"],))
+        elif action=="read":
+            nid=integer(request.form.get("id"),1,2**63-1)
+            db().execute("UPDATE security_notices SET seen=1 WHERE id=? AND user_id=?",(nid,g.user["id"]))
+        else:
+            abort(400)
+        return redirect(url_for("notifications"))
+    notices=db().execute("SELECT id,event,detail,created,seen FROM security_notices WHERE user_id=? ORDER BY id DESC LIMIT 200",(g.user["id"],)).fetchall()
+    return render_template("page.html",page="notifications",notices=notices)
+
 @app.route("/account",methods=["GET","POST"])
 def account():
     auth()
@@ -1270,6 +1304,7 @@ def account():
                 if not result.rowcount:
                     abort(404)
                 audit("session_revoked")
+                notify(conn,g.user["id"],"session_revoked")
             if token_hash==digest(session.get("sid","")):
                 session.clear()
                 return redirect(url_for("login"))
@@ -1277,6 +1312,7 @@ def account():
             return redirect(url_for("account"))
         if action == "logout_all":
             audit("sessions_revoked")
+            notify(db(),g.user["id"],"sessions_revoked")
             db().execute("UPDATE users SET version=version+1 WHERE id=?",(g.user["id"],))
             revoke_current()
             session.clear()
@@ -1287,6 +1323,7 @@ def account():
                 abort(400,"Usa entre 12 y 256 caracteres")
             db().execute("UPDATE users SET password=?,version=version+1 WHERE id=?", (generate_password_hash(new),g.user["id"]))
             audit("password_changed")
+            notify(db(),g.user["id"],"password_changed")
             session.clear()
             return redirect(url_for("login"))
         if action == "mfa_start":
@@ -1313,6 +1350,7 @@ def account():
                 conn.execute("DELETE FROM mfa_enrollments WHERE user_id=?",(g.user["id"],))
                 codes=new_recovery_codes(conn,g.user["id"])
                 audit("mfa_enabled")
+                notify(conn,g.user["id"],"mfa_enabled")
             session.clear()
             g.user=None
             return render_template("page.html",page="mfa_recovery",codes=codes)
@@ -1321,9 +1359,12 @@ def account():
             if step is None or step <= g.user["last_totp"]:
                 abort(403,"Código TOTP inválido o reutilizado")
             with tx() as conn:
-                conn.execute("UPDATE users SET last_totp=? WHERE id=?",(step,g.user["id"]))
+                updated=conn.execute("UPDATE users SET last_totp=? WHERE id=? AND last_totp<? AND version=?",(step,g.user["id"],step,g.user["version"]))
+                if updated.rowcount!=1:
+                    abort(403,"Código ya utilizado o sesión modificada.")
                 codes=new_recovery_codes(conn,g.user["id"])
                 audit("mfa_recovery_regenerated")
+                notify(conn,g.user["id"],"mfa_recovery_regenerated")
             return render_template("page.html",page="mfa_recovery",codes=codes)
         elif action == "mfa_disable":
             if policy("require_mfa") or (g.user["role"]=="admin" and policy("require_admin_mfa")):
@@ -1332,9 +1373,12 @@ def account():
             if step is None or step <= g.user["last_totp"]:
                 abort(403,"Código inválido o reutilizado")
             with tx() as conn:
-                conn.execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(g.user["id"],))
+                updated=conn.execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=? AND last_totp<? AND version=?",(g.user["id"],step,g.user["version"]))
+                if updated.rowcount!=1:
+                    abort(403,"Código ya utilizado o sesión modificada.")
                 conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(g.user["id"],))
                 audit("mfa_disabled")
+                notify(conn,g.user["id"],"mfa_disabled")
             session.clear()
             return redirect(url_for("login"))
         else:
@@ -1415,12 +1459,14 @@ def admin():
                         conn.execute("UPDATE users SET role=?,version=version+1 WHERE id=?",(new_role,uid))
                         conn.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
                         audit("role_changed",f"{row['username']}:{row['role']}->{new_role}")
+                        notify(conn,uid,"role_changed",new_role)
                     elif action == "sessions":
                         if uid==g.user["id"]:
                             abort(400,"Cierra tus sesiones desde Mi seguridad.")
                         conn.execute("UPDATE users SET version=version+1 WHERE id=?",(uid,))
                         conn.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
                         audit("user_sessions_revoked",row["username"])
+                        notify(conn,uid,"sessions_revoked_by_admin")
                     elif action == "reset":
                         if uid == g.user["id"]:
                             abort(400,"Usa tu perfil")
@@ -1429,6 +1475,8 @@ def admin():
                             abort(400,"Contraseña inválida")
                         conn.execute("UPDATE users SET password=?,totp=NULL,last_totp=-1,version=version+1 WHERE id=?",(generate_password_hash(pw),uid))
                         conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(uid,))
+                        conn.execute("DELETE FROM mfa_enrollments WHERE user_id=?",(uid,))
+                        notify(conn,uid,"credentials_reset")
                         conn.execute("DELETE FROM mfa_enrollments WHERE user_id=?",(uid,))
                     else:
                         conn.execute("UPDATE users SET quota=? WHERE id=?",(integer(request.form.get("quota"),1,1048576)*1024**2,uid))
@@ -1497,6 +1545,7 @@ def maintenance():
         conn.execute("DELETE FROM attempts WHERE bucket<?",(now//300-2,))
         audit_days=max(30,min(3650,int(os.environ.get("OT_AUDIT_RETENTION_DAYS","365"))))
         conn.execute("DELETE FROM audit WHERE at<?",(now-audit_days*86400,))
+        conn.execute("DELETE FROM security_notices WHERE created<?",(now-90*86400,))
         conn.execute("DELETE FROM mfa_enrollments WHERE expires<=?",(now,))
         expired_uploads=[r[0] for r in conn.execute("SELECT id FROM upload_sessions WHERE expires<=?",(now,))]
         conn.execute("DELETE FROM upload_sessions WHERE expires<=?",(now,))
