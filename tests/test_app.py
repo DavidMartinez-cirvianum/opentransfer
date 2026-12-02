@@ -292,6 +292,15 @@ class Tests(unittest.TestCase):
         again=self.login("bob")
         self.assertEqual(again.get("/admin").status_code,403)
 
+    def test_doctor_finds_orphaned_files(self):
+        from app import doctor
+        orphan=Path(os.environ["OT_FILES"])/"unexpected-file"
+        orphan.write_bytes(b"not registered")
+        with self.assertRaises(SystemExit) as caught:doctor()
+        self.assertEqual(caught.exception.code,2)
+        orphan.unlink()
+        doctor()
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)

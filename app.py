@@ -455,7 +455,7 @@ def login():
         return render_template("page.html", page="login")
     rate("login", 15)
     name = request.form.get("username","").strip().lower()
-    rate("login_user",8,digest(name)[:24] if name else "empty")
+    rate("login_user",8,digest(name+":"+(request.remote_addr or "unknown"))[:24])
     password = request.form.get("password","")
     row = db().execute("SELECT * FROM users WHERE username=? AND enabled=1", (name,)).fetchone()
     if not row or len(password)>256 or not check_password_hash(row["password"],password):
@@ -1452,6 +1452,7 @@ def doctor():
     expected={r[0] for r in conn.execute("SELECT id FROM files")}
     actual={p.name for p in FILES.iterdir() if p.is_file()}
     missing=expected-actual
+    orphans=actual-expected
     size_mismatch=0
     hash_mismatch=0
     verify_hash=os.environ.get("OT_CHECK_HASH","0")=="1"
@@ -1469,8 +1470,8 @@ def doctor():
     free=shutil.disk_usage(FILES).free
     av_required=os.environ.get("OT_AV_REQUIRED","0")=="1"
     scanner_missing=av_required and not shutil.which("clamdscan")
-    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} size_errors={size_mismatch} hash_errors={hash_mismatch} mfa_key_errors={invalid_mfa} av_required={int(av_required)} scanner_missing={int(bool(scanner_missing))} active_admins={admins} free_bytes={free}")
-    if check!="ok" or missing or size_mismatch or hash_mismatch or invalid_mfa or scanner_missing or admins<1 or free<16*1024**2:
+    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} orphans={len(orphans)} size_errors={size_mismatch} hash_errors={hash_mismatch} mfa_key_errors={invalid_mfa} av_required={int(av_required)} scanner_missing={int(bool(scanner_missing))} active_admins={admins} free_bytes={free}")
+    if check!="ok" or missing or orphans or size_mismatch or hash_mismatch or invalid_mfa or scanner_missing or admins<1 or free<16*1024**2:
         raise SystemExit(2)
 
 def cli():
