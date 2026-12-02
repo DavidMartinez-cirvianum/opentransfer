@@ -106,7 +106,7 @@
       <section class="panel upload-panel" id="upload-panel">
         <div class="panel-heading"><div><h2>Subir archivos</h2><p>Arrastra o selecciona varios documentos a la vez.</p></div><span class="subtle-tag">Máximo 50 archivos</span></div>
         {% if policies.allow_uploads %}
-        <form action="/upload" method="post" enctype="multipart/form-data" data-upload>
+        <form action="/upload" method="post" enctype="multipart/form-data" data-upload data-resumable>
           <input type="hidden" name="csrf" value="{{csrf()}}">
           <label class="drop-area" data-dropzone><span class="drop-icon"><svg class="icon"><use href="#i-upload"/></svg></span><strong>Arrastra los archivos aquí</strong><span>o <u>selecciónalos desde tu dispositivo</u></span><input type="file" name="file" multiple required></label>
           <div class="form-row"><label class="field grow">Carpeta destino<input name="folder" value="{{folder or ''}}" placeholder="Ej. Proyectos/2026"></label><button class="btn btn-primary" type="submit"><svg class="icon"><use href="#i-upload"/></svg> Subir archivos</button></div>

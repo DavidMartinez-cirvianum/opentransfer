@@ -129,6 +129,14 @@ CREATE TABLE IF NOT EXISTS requests (
  password TEXT
 );
 CREATE INDEX IF NOT EXISTS direct_grants_user_idx ON direct_grants(user_id);
+CREATE TABLE IF NOT EXISTS upload_sessions (
+ id TEXT PRIMARY KEY NOT NULL,
+ owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ filename TEXT NOT NULL, folder TEXT NOT NULL,
+ expected INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0,
+ expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS upload_sessions_owner ON upload_sessions(owner);
 CREATE TABLE IF NOT EXISTS mfa_enrollments (
  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
  secret TEXT NOT NULL, expires INTEGER NOT NULL
@@ -183,6 +191,7 @@ def connect():
 def init_db():
     DATA.mkdir(parents=True, exist_ok=True)
     FILES.mkdir(parents=True, exist_ok=True)
+    (FILES/".staging").mkdir(mode=0o700,parents=True,exist_ok=True)
     with connect() as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
@@ -259,6 +268,8 @@ def guard():
         session.clear()
     if request.endpoint == "upload" and not g.user:
         abort(401)
+    if request.endpoint=="upload_chunk" and request.content_length and request.content_length>2*1024**2+1024**2:
+        abort(413)
     if request.method == "POST":
         expected = session.get("csrf", "")
         actual = request.form.get("csrf", "")
@@ -669,7 +680,8 @@ def save_uploads(owner, folder, uploads, request_token=None):
             elif not g.user or current["version"]!=g.user["version"] or owner!=g.user["id"]:
                 abort(403)
             used=conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?",(owner,)).fetchone()[0]
-            if used+total>current["quota"]:
+            reserved=conn.execute("SELECT COALESCE(SUM(expected),0) FROM upload_sessions WHERE owner=? AND expires>?",(owner,int(time.time()))).fetchone()[0]
+            if used+reserved+total>current["quota"]:
                 abort(413,"Cuota de almacenamiento superada")
             if folder:
                 conn.execute("INSERT OR IGNORE INTO folders VALUES(?,?)",(owner,folder))
@@ -683,6 +695,116 @@ def save_uploads(owner, folder, uploads, request_token=None):
             for fid,_,_,_ in staged:
                 (FILES/fid).unlink(missing_ok=True)
     return len(staged)
+
+@app.post("/uploads/start")
+def upload_start():
+    auth()
+    gate("allow_uploads")
+    rate("upload_start",60)
+    name=name_valid(request.form.get("filename",""))
+    folder=folder_valid(request.form.get("folder",""))
+    size=integer(request.form.get("size"),1,min(MAX_BYTES,policy("max_upload_mb")*1024**2))
+    sid=secrets.token_hex(24)
+    with tx() as conn:
+        user=conn.execute("SELECT enabled,quota,version FROM users WHERE id=?",(g.user["id"],)).fetchone()
+        if not user or not user["enabled"] or user["version"]!=g.user["version"]:
+            abort(403)
+        used=conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?",(g.user["id"],)).fetchone()[0]
+        reserved=conn.execute("SELECT COALESCE(SUM(expected),0) FROM upload_sessions WHERE owner=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()[0]
+        if used+reserved+size>user["quota"]:
+            abort(413,"Cuota superada: cancela subidas pendientes o amplía la cuota.")
+        conn.execute("INSERT INTO upload_sessions VALUES(?,?,?,?,?,?,?)",
+             (sid,g.user["id"],name,folder,size,0,int(time.time())+86400))
+        audit("upload_started",sid)
+    return {"id":sid,"offset":0,"size":size,"chunk_bytes":2*1024**2}
+
+def upload_session(sid):
+    auth()
+    gate("allow_uploads")
+    if not re.fullmatch(r"[a-f0-9]{48}",sid):
+        abort(404)
+    row=db().execute("SELECT * FROM upload_sessions WHERE id=? AND owner=? AND expires>?",
+                    (sid,g.user["id"],int(time.time()))).fetchone()
+    if not row:
+        abort(404,"Subida no encontrada o caducada.")
+    return row
+
+@app.get("/uploads/<sid>/status")
+def upload_status(sid):
+    row=upload_session(sid)
+    return {"id":sid,"offset":row["offset"],"size":row["expected"],
+            "filename":row["filename"],"folder":row["folder"]}
+
+@app.post("/uploads/<sid>/cancel")
+def upload_cancel(sid):
+    row=upload_session(sid)
+    with tx() as conn:
+        conn.execute("DELETE FROM upload_sessions WHERE id=? AND owner=?",(sid,g.user["id"]))
+        audit("upload_cancelled",sid)
+    (FILES/".staging"/sid).unlink(missing_ok=True)
+    return {"cancelled":True}
+
+@app.post("/uploads/<sid>/chunk")
+def upload_chunk(sid):
+    row=upload_session(sid)
+    rate("upload_chunk",1500)
+    offset=integer(request.form.get("offset"),0,row["expected"])
+    part=request.files.get("chunk")
+    if part is None:
+        abort(400,"Falta el fragmento.")
+    chunk=part.stream.read(2*1024**2+1)
+    if not chunk or len(chunk)>2*1024**2:
+        abort(413,"Fragmento inválido (máximo 2 MiB).")
+    if row["expected"]>min(MAX_BYTES,policy("max_upload_mb")*1024**2):
+        abort(413,"El límite de subida ha cambiado.")
+    stage=FILES/".staging"/sid
+    with tx() as conn:
+        fresh=conn.execute("SELECT * FROM upload_sessions WHERE id=? AND owner=? AND expires>?",
+                    (sid,g.user["id"],int(time.time()))).fetchone()
+        if not fresh:
+            abort(404)
+        if fresh["offset"]!=offset:
+            return {"error":"offset_conflict","offset":fresh["offset"]},409
+        if offset+len(chunk)>fresh["expected"]:
+            abort(413)
+        if shutil.disk_usage(FILES).free<len(chunk)+16*1024**2:
+            abort(503,"Espacio insuficiente")
+        if offset==0:
+            with stage.open("wb") as target:
+                target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+        else:
+            if not stage.is_file():
+                abort(409,"Se ha perdido el archivo temporal. Cancela y reinicia esta subida.")
+            with stage.open("r+b") as target:
+                target.truncate(offset)
+                target.seek(offset)
+                target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+        end=offset+len(chunk)
+        if end<fresh["expected"]:
+            conn.execute("UPDATE upload_sessions SET offset=?,expires=? WHERE id=?",(end,int(time.time())+86400,sid))
+            return {"id":sid,"offset":end,"complete":False}
+        antivirus_scan(stage)
+        checksum=stream_sha256(stage)
+        user=conn.execute("SELECT enabled,quota,version FROM users WHERE id=?",(g.user["id"],)).fetchone()
+        used=conn.execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?",(g.user["id"],)).fetchone()[0]
+        if not user or not user["enabled"] or user["version"]!=g.user["version"] or used+fresh["expected"]>user["quota"]:
+            abort(413,"Cuota o permisos modificados. Subida no completada.")
+        os.replace(stage,FILES/sid)
+        try:
+            if fresh["folder"]:
+                conn.execute("INSERT OR IGNORE INTO folders VALUES(?,?)",(g.user["id"],fresh["folder"]))
+            conn.execute("INSERT INTO files(id,owner,name,folder,size,created,sha256) VALUES(?,?,?,?,?,?,?)",
+                 (sid,g.user["id"],fresh["filename"],fresh["folder"],fresh["expected"],int(time.time()),checksum))
+            conn.execute("DELETE FROM upload_sessions WHERE id=?",(sid,))
+            audit("upload_completed",sid)
+        except BaseException:
+            (FILES/sid).unlink(missing_ok=True)
+            raise
+    return {"id":sid,"offset":end,"complete":True}
 
 @app.post("/upload")
 def upload():
@@ -1283,6 +1405,8 @@ def maintenance():
         conn.execute("DELETE FROM requests WHERE expires<=?",(now,))
         conn.execute("DELETE FROM attempts WHERE bucket<?",(now//300-2,))
         conn.execute("DELETE FROM mfa_enrollments WHERE expires<=?",(now,))
+        expired_uploads=[r[0] for r in conn.execute("SELECT id FROM upload_sessions WHERE expires<=?",(now,))]
+        conn.execute("DELETE FROM upload_sessions WHERE expires<=?",(now,))
         # Upgrade legacy unencrypted MFA secrets in place without invalidating TOTP.
         old=conn.execute("SELECT id,totp FROM users WHERE totp IS NOT NULL AND totp NOT LIKE 'fernet:%'").fetchall()
         for row in old:
@@ -1290,6 +1414,8 @@ def maintenance():
         conn.execute("INSERT INTO audit(actor,action,detail,at) VALUES('system','maintenance',?,?)",(f"purged={len(doomed)}",now))
     for fid in doomed:
         (FILES/fid).unlink(missing_ok=True)
+    for sid in expired_uploads:
+        (FILES/".staging"/sid).unlink(missing_ok=True)
     conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
     conn.execute("PRAGMA optimize")
     print(f"Maintenance complete. Purged {len(doomed)} file(s).")

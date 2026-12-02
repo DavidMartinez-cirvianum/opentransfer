@@ -57,7 +57,75 @@
     });
     input?.addEventListener("change",()=>{const title=$("strong",zone);if(title&&input.files.length)title.textContent=input.files.length+" archivo(s) seleccionados";});
   });
-  $$("form[data-upload]").forEach(form=>{
+  // Transfers above 8 MiB use resumable 2 MiB chunks. Short files retain the legacy form.
+  $('form[data-upload][data-resumable]').forEach(form=>{
+    form.addEventListener("submit",async event=>{
+      const fileInput=$('input[type="file"]',form), files=Array.from(fileInput?.files||[]);
+      if(!files.some(file=>file.size>8*1024*1024))return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const button=$('button[type="submit"],button:not([type])',form);
+      if(!button || button.disabled)return;
+      const csrf=$('input[name="csrf"]',form)?.value;
+      const folder=$('input[name="folder"]',form)?.value||"";
+      const progress=$("[data-progress]",form),status=$("[data-status]",form);
+      button.disabled=true;
+      if(progress){progress.hidden=false;progress.value=0;}
+      try{
+        let completeBytes=0;
+        const totalBytes=files.reduce((sum,file)=>sum+file.size,0);
+        const api=async(url,data)=>{
+          const response=await fetch(url,{method:"POST",body:data,credentials:"same-origin"});
+          const json=await response.json().catch(()=>({error:"Error del servidor "+response.status}));
+          if(!response.ok)throw Error(json.error||json.description||"HTTP "+response.status);
+          return json;
+        };
+        for(const file of files){
+          const key="ot-resume:"+[file.name,file.size,file.lastModified,folder].join(":");
+          let upload=null;
+          const previous=localStorage.getItem(key);
+          if(previous){
+            try{
+              const response=await fetch("/uploads/"+previous+"/status",{credentials:"same-origin"});
+              if(response.ok){
+                const found=await response.json();
+                if(found.filename===file.name&&found.size===file.size&&found.folder===folder)upload=found;
+              }
+            }catch{}
+          }
+          if(!upload){
+            const formData=new FormData();
+            formData.append("csrf",csrf);
+            formData.append("filename",file.name);
+            formData.append("size",String(file.size));
+            formData.append("folder",folder);
+            upload=await api("/uploads/start",formData);
+            localStorage.setItem(key,upload.id);
+          }
+          let offset=upload.offset;
+          while(offset<file.size){
+            const end=Math.min(offset+2*1024*1024,file.size);
+            const chunk=new FormData();
+            chunk.append("csrf",csrf);
+            chunk.append("offset",String(offset));
+            chunk.append("chunk",file.slice(offset,end),"chunk.bin");
+            const response=await api("/uploads/"+upload.id+"/chunk",chunk);
+            offset=response.offset;
+            if(progress)progress.value=100*(completeBytes+offset)/totalBytes;
+            if(status)status.textContent=file.name+" · "+Math.floor(100*(completeBytes+offset)/totalBytes)+"%";
+            if(response.complete){localStorage.removeItem(key);break;}
+          }
+          completeBytes+=file.size;
+        }
+        if(status)status.textContent="Subida completada. Actualizando archivos…";
+        window.location.assign("/");
+      }catch(error){
+        if(status)status.textContent="Subida pausada: "+error.message+". Vuelve a seleccionar los archivos para reanudar.";
+        button.disabled=false;
+      }
+    });
+  });
+  $("form[data-upload]").forEach(form=>{
     form.addEventListener("submit",event=>{
       if(!window.XMLHttpRequest)return;
       event.preventDefault();

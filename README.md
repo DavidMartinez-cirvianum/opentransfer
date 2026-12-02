@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.2 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.3 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -136,3 +136,9 @@ La instalación nativa configura un timer de **backup diario offline** (detiene 
 Las nuevas claves TOTP se cifran con Fernet (cifrado autenticado) en la base de datos. El secreto de enrolamiento se conserva en SQLite solo 10 minutos, no en la cookie Flask, y se elimina al completar el proceso. `opentransfer-admin maintain` migra claves TOTP anteriores que estuvieran en claro. El instalador nativo genera `OT_MFA_KEY` en la configuración root-owned; en Docker sin `OT_MFA_KEY` se usa una clave derivada de `OT_SECRET` (conserva esa clave: perderla impide descifrar MFA).
 
 El cifrado protege contra un robo de **solo la base de datos**, no contra la toma del servidor o del proceso de aplicación. Las contraseñas siguen almacenadas con hash y los códigos de recuperación se guardan mediante HMAC de un solo uso.
+
+## Subidas reanudables (rc.3)
+
+La interfaz divide archivos de más de 8 MiB en fragmentos de 2 MiB y guarda un identificador de sesión localmente, de modo que puedes volver a seleccionar el mismo archivo en el mismo navegador para reanudarlo tras una interrupción. Los endpoints internos `POST /uploads/start`, `GET /uploads/<id>/status`, `POST /uploads/<id>/chunk` y `POST /uploads/<id>/cancel` están vinculados al usuario autenticado, respetan CSRF, límites de almacenamiento, cuota reservada y políticas, e impiden sobrescribir offsets arbitrarios. Los archivos temporales se guardan en `.staging` fuera del directorio web, no están disponibles para descargar y caducan tras 24 horas.
+
+No es una sincronización automática ni permite reanudar solicitudes públicas sin cuenta. Los archivos seleccionados de menos de 8 MiB siguen utilizando la subida directa.

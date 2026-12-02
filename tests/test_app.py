@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("mfa_enrollments","recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
+            for table in ("upload_sessions","mfa_enrollments","recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -101,7 +101,7 @@ class Tests(unittest.TestCase):
     def test_security_headers_and_health_version(self):
         r=self.c.get("/healthz")
         self.assertEqual(r.status_code,200)
-        self.assertEqual(r.json["version"],"1.0.0-rc.2")
+        self.assertEqual(r.json["version"],"1.0.0-rc.3")
         login=self.c.get("/login")
         self.assertIn("Content-Security-Policy",login.headers)
         self.assertEqual(login.headers["X-Frame-Options"],"DENY")
@@ -237,6 +237,40 @@ class Tests(unittest.TestCase):
             self.assertTrue(saved.startswith("fernet:"))
             self.assertEqual(reveal_totp(saved),plain)
             self.assertIsNone(db.execute("SELECT 1 FROM mfa_enrollments").fetchone())
+
+    def test_resumable_upload_security_and_quota(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        start=self.post(alice,"/uploads/start",{"filename":"large.bin","folder":"Work","size":"7"})
+        self.assertEqual(start.status_code,200)
+        sid=start.json["id"]
+        self.assertEqual(bob.get("/uploads/"+sid+"/status").status_code,404)
+        self.assertEqual(self.post(bob,"/uploads/"+sid+"/chunk",{"offset":"0","chunk":(io.BytesIO(b"abc"),"x.bin")}).status_code,404)
+        first=self.post(alice,"/uploads/"+sid+"/chunk",{"offset":"0","chunk":(io.BytesIO(b"abc"),"x.bin")})
+        self.assertEqual(first.status_code,200)
+        self.assertEqual(first.json["offset"],3)
+        conflict=self.post(alice,"/uploads/"+sid+"/chunk",{"offset":"0","chunk":(io.BytesIO(b"ab"),"x.bin")})
+        self.assertEqual(conflict.status_code,409)
+        self.assertEqual(conflict.json["offset"],3)
+        second=self.post(alice,"/uploads/"+sid+"/chunk",{"offset":"3","chunk":(io.BytesIO(b"defg"),"x.bin")})
+        self.assertTrue(second.json["complete"])
+        self.assertEqual(alice.get("/files/"+sid+"/download").data,b"abcdefg")
+        self.assertEqual(bob.get("/files/"+sid+"/download").status_code,403)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM upload_sessions").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT sha256 FROM files WHERE id=?",(sid,)).fetchone()[0],__import__("hashlib").sha256(b"abcdefg").hexdigest())
+
+    def test_resumable_quota_reserved_and_cancel(self):
+        alice=self.login("alice")
+        with connect() as db:
+            db.execute("UPDATE users SET quota=10 WHERE username='alice'")
+        r=self.post(alice,"/uploads/start",{"filename":"one.bin","size":"8"})
+        self.assertEqual(r.status_code,200)
+        sid=r.json["id"]
+        self.assertEqual(self.post(alice,"/uploads/start",{"filename":"two.bin","size":"3"}).status_code,413)
+        self.assertEqual(self.post(alice,"/upload",{"file":(io.BytesIO(b"abc"),"three.bin")}).status_code,413)
+        self.assertEqual(self.post(alice,"/uploads/"+sid+"/cancel",{}).status_code,200)
+        self.assertEqual(self.post(alice,"/uploads/start",{"filename":"two.bin","size":"3"}).status_code,200)
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
