@@ -37,6 +37,10 @@ jobs:
           sudo opentransfer-admin doctor
           sudo opentransfer-admin maintain
           sudo opentransfer-release-check --local
+          if sudo opentransfer-release-check --production; then
+            echo "Production gate must reject the test server without HTTPS and antivirus"
+            exit 1
+          fi
           sudo systemctl is-active --quiet opentransfer-maintenance.timer
           sudo systemctl is-active --quiet opentransfer-backup.timer
           sudo test -x /usr/local/sbin/opentransfer-backup

@@ -5,7 +5,9 @@ set -Eeuo pipefail
 MODE="$1"
 CONFIG=/etc/opentransfer/instance.env
 [[ -f "$CONFIG" ]] || { echo "No existe la configuración nativa."; exit 2; }
+set -a
 source "$CONFIG"
+set +a
 errors=0
 warns=0
 pass() { printf '[OK] %s\n' "$*"; }
@@ -33,7 +35,7 @@ if [[ "$MODE" == --production ]]; then
   else
     fail "Activa y verifica ClamAV antes de aceptar archivos de clientes"
   fi
-  no_mfa="$(runuser -u opentransfer -- /opt/opentransfer/current/venv/bin/python -c 'from app import connect; print(connect().execute("SELECT COUNT(*) FROM users WHERE role=? AND enabled=1 AND totp IS NULL",("admin",)).fetchone()[0])' 2>/dev/null || echo ERROR)"
+  no_mfa="$(runuser -u opentransfer -- /opt/opentransfer/current/venv/bin/python -c 'import sys; sys.path.insert(0,"/opt/opentransfer/current"); from app import connect; print(connect().execute("SELECT COUNT(*) FROM users WHERE role=? AND enabled=1 AND totp IS NULL",("admin",)).fetchone()[0])' 2>/dev/null || echo ERROR)"
   [[ "$no_mfa" == 0 ]] && pass "Todos los administradores activos tienen MFA" || fail "Hay administradores sin MFA o error de lectura"
   warn "Verifica copia off-site cifrada y recuperación real (no se detecta automáticamente)"
   warn "Requiere auditoría externa, revisión RGPD y políticas de soporte antes de vender"
