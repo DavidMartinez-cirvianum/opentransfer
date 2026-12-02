@@ -1,6 +1,6 @@
 # OpenTransfer
 
-**Secure file workspace · Linux nativo · V1 Release Candidate `1.5.0-rc.1`**
+**Secure file workspace · Linux nativo · V1 Release Candidate `1.5.0-rc.2`**
 
 OpenTransfer permite subir, recibir, gestionar y compartir archivos desde un servidor propio. La interfaz incluye barra lateral, carpetas, buscador, administración, políticas de seguridad, tema claro/oscuro y navegación móvil.
 
@@ -114,3 +114,5 @@ Esta versión no incluye passkeys/WebAuthn, avisos push de Google Authenticator,
 ## Cambios 1.5
 
 Sesiones individuales con fecha, IP y navegador, revocación por sesión con contraseña y aislamiento por usuario. El MFA obligatorio no se puede desactivar desde la cuenta. Las solicitudes antiguas sin contraseña se bloquean al exigir contraseña. Los gestores no pueden borrar definitivamente archivos ajenos; los permisos explícitos se eliminan al enviar a papelera. Las ACL heredadas vuelven a aplicarse al restaurar.
+
+El centro `/transfers` reúne subidas pendientes, cuota reservada, enlaces y solicitudes propios. Permite cancelar cargas aunque se bloqueen nuevas subidas y revocar enlaces propios. Los gestores de archivos ajenos conservan la gestión desde la ficha individual.

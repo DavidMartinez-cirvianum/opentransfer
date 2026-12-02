@@ -330,6 +330,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.post(alice,"/trash",{"action":"restore","fid":fid},"/trash").status_code,302)
         self.assertEqual(bob.get(p+"/download").status_code,403)
 
+    def test_transfer_center_isolated_and_revokes_links(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        fid=self.upload(alice)
+        p="/files/"+fid
+        self.assertEqual(self.post(alice,p,{"action":"share","days":"1","limit":"0"},p).status_code,302)
+        start=self.post(alice,"/uploads/start",{"filename":"private-transfer.bin","size":"10"})
+        self.assertEqual(start.status_code,200)
+        sid=start.json["id"]
+        with connect() as db:token=db.execute("SELECT token FROM links").fetchone()[0]
+        self.assertIn(b"private-transfer.bin",alice.get("/transfers").data)
+        self.assertNotIn(b"private-transfer.bin",bob.get("/transfers").data)
+        self.assertNotIn(token.encode(),bob.get("/transfers").data)
+        self.assertEqual(self.post(bob,"/transfers/revoke-link",{"token":token},"/transfers").status_code,404)
+        self.assertEqual(self.post(alice,"/transfers/revoke-link",{"token":token},"/transfers").status_code,302)
+        self.assertEqual(self.c.get("/s/"+token).status_code,404)
+        with connect() as db:db.execute("INSERT INTO site_settings VALUES('allow_uploads','0')")
+        self.assertEqual(self.post(alice,"/uploads/"+sid+"/cancel",{"return_to":"transfers"},"/transfers").status_code,302)
+        with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM upload_sessions").fetchone()[0],0)
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)

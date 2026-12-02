@@ -726,9 +726,10 @@ def upload_start():
         audit("upload_started",sid)
     return {"id":sid,"offset":0,"size":size,"chunk_bytes":2*1024**2}
 
-def upload_session(sid):
+def upload_session(sid, require_uploads=True):
     auth()
-    gate("allow_uploads")
+    if require_uploads:
+        gate("allow_uploads")
     if not re.fullmatch(r"[a-f0-9]{48}",sid):
         abort(404)
     row=db().execute("SELECT * FROM upload_sessions WHERE id=? AND owner=? AND expires>?",
@@ -745,12 +746,42 @@ def upload_status(sid):
 
 @app.post("/uploads/<sid>/cancel")
 def upload_cancel(sid):
-    row=upload_session(sid)
+    upload_session(sid,False)
     with tx() as conn:
-        conn.execute("DELETE FROM upload_sessions WHERE id=? AND owner=?",(sid,g.user["id"]))
+        deleted=conn.execute("DELETE FROM upload_sessions WHERE id=? AND owner=?",(sid,g.user["id"]))
+        if not deleted.rowcount:
+            abort(404)
         audit("upload_cancelled",sid)
     (FILES/".staging"/sid).unlink(missing_ok=True)
+    if request.form.get("return_to")=="transfers":
+        flash("Transferencia cancelada y cuota liberada.")
+        return redirect(url_for("transfers"))
     return {"cancelled":True}
+
+@app.get("/transfers")
+def transfers():
+    auth()
+    uid=g.user["id"]
+    now=int(time.time())
+    uploads=db().execute("SELECT * FROM upload_sessions WHERE owner=? AND expires>? ORDER BY expires DESC",(uid,now)).fetchall()
+    links=db().execute("""SELECT l.*,f.name,f.id AS fid FROM links l JOIN files f ON f.id=l.file_id
+        WHERE f.owner=? AND l.expires>? AND NOT EXISTS (SELECT 1 FROM trash WHERE file_id=f.id)
+        ORDER BY l.expires ASC""",(uid,now)).fetchall()
+    requests=db().execute("SELECT * FROM requests WHERE owner=? AND expires>? ORDER BY expires ASC",(uid,now)).fetchall()
+    return render_template("page.html",page="transfers",uploads=uploads,links=links,requests=requests,
+        reserved=sum(r["expected"] for r in uploads),now=now)
+
+@app.post("/transfers/revoke-link")
+def revoke_transfer_link():
+    auth()
+    token=request.form.get("token","")
+    with tx() as conn:
+        result=conn.execute("DELETE FROM links WHERE token=? AND file_id IN (SELECT id FROM files WHERE owner=?)",(token,g.user["id"]))
+        if not result.rowcount:
+            abort(404)
+        audit("link_revoked")
+    flash("Enlace revocado.")
+    return redirect(url_for("transfers"))
 
 @app.post("/uploads/<sid>/chunk")
 def upload_chunk(sid):
@@ -771,6 +802,9 @@ def upload_chunk(sid):
                     (sid,g.user["id"],int(time.time()))).fetchone()
         if not fresh:
             abort(404)
+        active=conn.execute("SELECT 1 FROM users u JOIN sessions s ON s.user_id=u.id WHERE u.id=? AND u.enabled=1 AND u.version=? AND s.token_hash=? AND s.version=u.version AND s.expires>?",(g.user["id"],g.user["version"],digest(session.get("sid","")),int(time.time()))).fetchone()
+        if not active:
+            abort(401)
         if fresh["offset"]!=offset:
             return {"error":"offset_conflict","offset":fresh["offset"]},409
         if offset+len(chunk)>fresh["expected"]:
@@ -1457,7 +1491,7 @@ def maintenance():
         doomed=[r[0] for r in conn.execute("SELECT file_id FROM trash WHERE deleted<?",(cutoff,))]
         for fid in doomed:
             conn.execute("DELETE FROM files WHERE id=?",(fid,))
-        conn.execute("DELETE FROM sessions WHERE expires<=?",(now,))
+        conn.execute("DELETE FROM sessions WHERE expires<=? OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id=sessions.user_id AND u.enabled=1 AND u.version=sessions.version)",(now,))
         conn.execute("DELETE FROM links WHERE expires<=?",(now,))
         conn.execute("DELETE FROM requests WHERE expires<=?",(now,))
         conn.execute("DELETE FROM attempts WHERE bucket<?",(now//300-2,))

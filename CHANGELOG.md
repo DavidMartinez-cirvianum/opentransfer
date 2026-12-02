@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0-rc.2
+- Unified transfer center with quota reservations and link revocation.
+- Cancel pending uploads even when new uploads are disabled.
+- Recheck active session during chunk writes and clean revoked session records.
+
+
 ## 1.5.0-rc.1
 - Individual session management and revocation.
 - Mandatory MFA cannot be disabled by the user.
