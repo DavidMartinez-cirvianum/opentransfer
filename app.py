@@ -150,7 +150,7 @@ CREATE TABLE IF NOT EXISTS upload_sessions (
 CREATE INDEX IF NOT EXISTS upload_sessions_owner ON upload_sessions(owner);
 CREATE TABLE IF NOT EXISTS mfa_enrollments (
  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
- secret TEXT NOT NULL, expires INTEGER NOT NULL
+ secret TEXT NOT NULL, expires INTEGER NOT NULL, session_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS recovery_codes (
  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -210,6 +210,9 @@ def init_db():
         try:
             if "sha256" not in {r[1] for r in db.execute("PRAGMA table_info(files)")}:
                 db.execute("ALTER TABLE files ADD COLUMN sha256 TEXT")
+            if "session_hash" not in {r[1] for r in db.execute("PRAGMA table_info(mfa_enrollments)")}:
+                db.execute("ALTER TABLE mfa_enrollments ADD COLUMN session_hash TEXT")
+                db.execute("DELETE FROM mfa_enrollments WHERE session_hash IS NULL")
             db.commit()
         except BaseException:
             db.rollback()
@@ -1254,7 +1257,7 @@ def shared(token):
 @app.get("/account/mfa/qr.svg")
 def mfa_qr():
     auth()
-    row=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
+    row=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>? AND session_hash=?",(g.user["id"],int(time.time()),digest(session.get("sid","")))).fetchone()
     if not row or g.user["totp"]:
         abort(404)
     secret=reveal_totp(row["secret"])
@@ -1331,12 +1334,12 @@ def account():
                 abort(400)
             secret=pyotp.random_base32()
             with tx() as conn:
-                conn.execute("""INSERT INTO mfa_enrollments(user_id,secret,expires) VALUES(?,?,?)
-                ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret,expires=excluded.expires""",
-                (g.user["id"],protect_totp(secret),int(time.time())+600))
+                conn.execute("""INSERT INTO mfa_enrollments(user_id,secret,expires,session_hash) VALUES(?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret,expires=excluded.expires,session_hash=excluded.session_hash""",
+                (g.user["id"],protect_totp(secret),int(time.time())+600,digest(session.get("sid",""))))
                 audit("mfa_enrollment_started")
         elif action == "mfa_enable":
-            pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
+            pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>? AND session_hash=?",(g.user["id"],int(time.time()),digest(session.get("sid","")))).fetchone()
             if not pending or g.user["totp"]:
                 abort(400,"La configuración MFA caducó. Iníciala de nuevo.")
             secret=reveal_totp(pending["secret"])
@@ -1346,7 +1349,12 @@ def account():
             if step is None:
                 abort(400,"Código inválido")
             with tx() as conn:
-                conn.execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=?", (protect_totp(secret),step,g.user["id"]))
+                enrollment=conn.execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>? AND session_hash=?",(g.user["id"],int(time.time()),digest(session.get("sid","")))).fetchone()
+                if not enrollment or enrollment["secret"]!=pending["secret"]:
+                    abort(409,"La configuración MFA ha cambiado. Iníciala de nuevo.")
+                changed=conn.execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=? AND version=? AND enabled=1 AND totp IS NULL", (protect_totp(secret),step,g.user["id"],g.user["version"]))
+                if not changed.rowcount:
+                    abort(409,"La cuenta ha cambiado.")
                 conn.execute("DELETE FROM mfa_enrollments WHERE user_id=?",(g.user["id"],))
                 codes=new_recovery_codes(conn,g.user["id"])
                 audit("mfa_enabled")
@@ -1373,7 +1381,10 @@ def account():
             if step is None or step <= g.user["last_totp"]:
                 abort(403,"Código inválido o reutilizado")
             with tx() as conn:
-                updated=conn.execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=? AND last_totp<? AND version=?",(g.user["id"],step,g.user["version"]))
+                g.pop("_policies",None)
+                if policy("require_mfa") or (g.user["role"]=="admin" and policy("require_admin_mfa")):
+                    abort(403,"La política de seguridad exige mantener MFA activo.")
+                updated=conn.execute("UPDATE users SET totp=NULL,last_totp=-1,version=version+1 WHERE id=? AND last_totp<? AND version=? AND enabled=1 AND totp=?",(g.user["id"],step,g.user["version"],g.user["totp"]))
                 if updated.rowcount!=1:
                     abort(403,"Código ya utilizado o sesión modificada.")
                 conn.execute("DELETE FROM recovery_codes WHERE user_id=?",(g.user["id"],))
@@ -1384,7 +1395,7 @@ def account():
         else:
             abort(400)
         return redirect(url_for("account"))
-    pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
+    pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>? AND session_hash=?",(g.user["id"],int(time.time()),digest(session.get("sid","")))).fetchone()
     enroll=reveal_totp(pending["secret"]) if pending else None
     recent=db().execute("SELECT at,action,detail FROM audit WHERE actor=? ORDER BY id DESC LIMIT 25",(g.user["username"],)).fetchall()
     active_sessions=db().execute("""SELECT s.token_hash,s.expires,d.created,d.ip,d.agent

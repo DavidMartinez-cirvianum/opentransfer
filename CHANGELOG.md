@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0-rc.3
+- Bind MFA enrollment to its initiating authenticated session.
+- Recheck mandatory MFA policy during updates and add regression tests.
+
+
 ## 1.5.0-rc.2
 - Private in-app security notices and per-account read state.
 - Atomic TOTP recovery and MFA disabling checks.

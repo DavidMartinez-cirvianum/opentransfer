@@ -362,6 +362,29 @@ class Tests(unittest.TestCase):
         with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM security_notices WHERE user_id=2 AND seen=0").fetchone()[0],0)
         self.assertEqual(self.c.get("/notifications").status_code,401)
 
+    def test_mfa_enrollment_is_bound_to_session(self):
+        alice=self.login("alice")
+        other=self.login("alice")
+        self.assertEqual(self.post(alice,"/account",{"action":"mfa_start","current":"test-password-123"},"/account").status_code,302)
+        self.assertEqual(alice.get("/account/mfa/qr.svg").status_code,200)
+        self.assertEqual(other.get("/account/mfa/qr.svg").status_code,404)
+        with connect() as db:
+            protected=db.execute("SELECT secret FROM mfa_enrollments").fetchone()[0]
+        from app import reveal_totp
+        import pyotp
+        code=pyotp.TOTP(reveal_totp(protected)).now()
+        self.assertEqual(self.post(other,"/account",{"action":"mfa_enable","current":"test-password-123","code":code},"/account").status_code,400)
+        self.assertEqual(self.post(alice,"/account",{"action":"mfa_enable","current":"test-password-123","code":code},"/account").status_code,200)
+        self.assertEqual(other.get("/account").status_code,401)
+
+    def test_password_policy_blocks_existing_request(self):
+        alice=self.login("alice")
+        self.assertEqual(self.post(alice,"/requests",{"action":"create","title":"Private request","folder":"Work","days":"1","limit":"1"},"/requests").status_code,302)
+        with connect() as db:
+            token=db.execute("SELECT token FROM requests").fetchone()[0]
+            db.execute("INSERT INTO site_settings VALUES('require_request_password','1')")
+        self.assertEqual(self.c.get("/r/"+token).status_code,404)
+
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
         self.assertEqual(self.c.get("/readyz").status_code,200)

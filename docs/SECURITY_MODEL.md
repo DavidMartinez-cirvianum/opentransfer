@@ -13,3 +13,7 @@ Enlaces públicos y solicitudes externas usan tokens aleatorios: cualquiera con 
 SQLite debe estar en almacenamiento local. Los backups offline causan una ventana de mantenimiento; la auditoría en SQLite es mutable para root. Configura cifrado de disco, logs externos protegidos, backups off-site y vigilancia del host cuando sean necesarios.
 
 **Tests, dependencias auditadas y CodeQL no son una certificación ni un pentest.**
+
+## 1.5
+
+El alta temporal de MFA está asociada a la sesión iniciadora. Las sesiones individuales se revocan mediante contraseña; los hashes de sesión no son tokens de acceso. Los permisos directos se eliminan al enviar a papelera y solo propietario/administrador autorizado puede borrar definitivamente. Los permisos heredados se reaplican al restaurar.

@@ -1,6 +1,6 @@
 # OpenTransfer V1 — Verificación de lanzamiento
 
-**Versión: 1.0.0-rc.6, release candidate para piloto controlado.**
+**Versión: 1.5.0-rc.3, release candidate para piloto controlado.**
 
 ## Entregado y comprobable en el repositorio
 
