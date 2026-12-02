@@ -101,7 +101,7 @@ class Tests(unittest.TestCase):
     def test_security_headers_and_health_version(self):
         r=self.c.get("/healthz")
         self.assertEqual(r.status_code,200)
-        self.assertEqual(r.json["version"],"0.6.0")
+        self.assertEqual(r.json["version"],"1.0.0-rc.1")
         login=self.c.get("/login")
         self.assertIn("Content-Security-Policy",login.headers)
         self.assertEqual(login.headers["X-Frame-Options"],"DENY")
@@ -187,6 +187,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.post(alice,"/folders/permissions",{"folder":"Work","action":"revoke","subject":"user","subject_id":"3"},"/folders/permissions?folder=Work").status_code,302)
         self.assertEqual(bob.get(p+"/download").status_code,403)
         self.assertEqual(admin.get(p+"/download").data,b"hello world")
+
+    def test_upload_checksum_and_integrity(self):
+        import hashlib
+        from app import doctor
+        alice=self.login("alice")
+        fid=self.upload(alice)
+        with connect() as db:
+            row=db.execute("SELECT sha256,size FROM files WHERE id=?",(fid,)).fetchone()
+        self.assertEqual(row["sha256"],hashlib.sha256(b"hello world").hexdigest())
+        self.assertEqual(row["size"],11)
+        doctor()
+        (Path(os.environ["OT_FILES"])/fid).write_bytes(b"edited")
+        with self.assertRaises(SystemExit) as caught:doctor()
+        self.assertEqual(caught.exception.code,2)
+
+    def test_antivirus_fail_closed(self):
+        from unittest.mock import patch,Mock
+        alice=self.login("alice")
+        with patch.dict(os.environ,{"OT_AV_REQUIRED":"1"}):
+            with patch("app.shutil.which",return_value="/usr/bin/clamdscan"):
+                with patch("app.subprocess.run",return_value=Mock(returncode=1)) as scanner:
+                    response=self.post(alice,"/upload",{"file":(io.BytesIO(b"suspect"),"suspect.txt")})
+                    self.assertEqual(response.status_code,422)
+                    self.assertTrue(scanner.called)
+                    with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM files").fetchone()[0],0)
+                    self.assertFalse(any(Path(os.environ["OT_FILES"]).iterdir()))
+            with patch("app.shutil.which",return_value=None):
+                response=self.post(alice,"/upload",{"file":(io.BytesIO(b"anything"),"other.txt")})
+                self.assertEqual(response.status_code,503)
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)

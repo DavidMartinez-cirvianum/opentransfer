@@ -9,6 +9,7 @@ import hashlib
 import csv
 import io
 import shutil
+import subprocess
 import zipfile
 import tempfile
 from pathlib import Path
@@ -61,7 +62,8 @@ CREATE TABLE IF NOT EXISTS members (
 );
 CREATE TABLE IF NOT EXISTS files (
  id TEXT PRIMARY KEY, owner INTEGER NOT NULL REFERENCES users(id), name TEXT NOT NULL,
- folder TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, created INTEGER NOT NULL
+ folder TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, created INTEGER NOT NULL,
+ sha256 TEXT
 );
 CREATE TABLE IF NOT EXISTS grants (
  file_id TEXT REFERENCES files(id) ON DELETE CASCADE,
@@ -159,6 +161,14 @@ def init_db():
     with connect() as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if "sha256" not in {r[1] for r in db.execute("PRAGMA table_info(files)")}:
+                db.execute("ALTER TABLE files ADD COLUMN sha256 TEXT")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
 def db():
     if "db" not in g:
@@ -560,6 +570,31 @@ def get_file(fid, manage=False):
         require_file(row,"view")
     return row
 
+def antivirus_scan(path):
+    """Fail closed if the administrator requires ClamAV and scanning fails."""
+    if os.environ.get("OT_AV_REQUIRED","0") != "1":
+        return
+    binary=shutil.which("clamdscan")
+    if not binary:
+        abort(503,"El antivirus es obligatorio pero clamdscan no está instalado.")
+    try:
+        # --fdpass lets clamd read the private upload via the local Unix socket.
+        result=subprocess.run([binary,"--fdpass","--no-summary","--stdout","--",str(path)],
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=300,check=False)
+    except (OSError,subprocess.TimeoutExpired):
+        abort(503,"No es posible comprobar la seguridad del archivo.")
+    if result.returncode==1:
+        abort(422,"El antivirus ha rechazado un archivo sospechoso.")
+    if result.returncode!=0:
+        abort(503,"El antivirus no está disponible. Se ha cancelado la subida.")
+
+def stream_sha256(path):
+    h=hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda:source.read(1024*1024),b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 def save_uploads(owner, folder, uploads, request_token=None):
     gate("allow_file_requests" if request_token else "allow_uploads")
     if not uploads or any(not up.filename for up in uploads) or len(uploads)>50:
@@ -576,7 +611,8 @@ def save_uploads(owner, folder, uploads, request_token=None):
             path=FILES/fid
             count=0
             with path.open("xb") as out:
-                staged.append((fid,name,0))
+                staged.append((fid,name,0,None))
+                hasher=hashlib.sha256()
                 while True:
                     chunk=up.stream.read(1024*1024)
                     if not chunk:
@@ -586,9 +622,11 @@ def save_uploads(owner, folder, uploads, request_token=None):
                     if total>min(MAX_BYTES,policy("max_upload_mb")*1024**2):
                         abort(413)
                     out.write(chunk)
+                    hasher.update(chunk)
                 out.flush()
                 os.fsync(out.fileno())
-            staged[-1]=(fid,name,count)
+            antivirus_scan(path)
+            staged[-1]=(fid,name,count,hasher.hexdigest())
         with tx() as conn:
             current=conn.execute("SELECT * FROM users WHERE id=?",(owner,)).fetchone()
             if not current or not current["enabled"]:
@@ -607,13 +645,14 @@ def save_uploads(owner, folder, uploads, request_token=None):
                 abort(413,"Cuota de almacenamiento superada")
             if folder:
                 conn.execute("INSERT OR IGNORE INTO folders VALUES(?,?)",(owner,folder))
-            for fid,name,count in staged:
-                conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",(fid,owner,name,folder,count,int(time.time())))
+            for fid,name,count,checksum in staged:
+                conn.execute("INSERT INTO files(id,owner,name,folder,size,created,sha256) VALUES(?,?,?,?,?,?,?)",
+                    (fid,owner,name,folder,count,int(time.time()),checksum))
                 audit("request_upload" if request_token else "upload",fid,actor="external" if request_token else None)
         committed=True
     finally:
         if not committed:
-            for fid,_,_ in staged:
+            for fid,_,_,_ in staged:
                 (FILES/fid).unlink(missing_ok=True)
     return len(staged)
 
@@ -1177,6 +1216,7 @@ def admin():
 @app.errorhandler(429)
 @app.errorhandler(409)
 @app.errorhandler(415)
+@app.errorhandler(422)
 @app.errorhandler(503)
 def error(exc):
     return render_template("page.html",page="error",error=exc),exc.code
@@ -1214,10 +1254,23 @@ def doctor():
     expected={r[0] for r in conn.execute("SELECT id FROM files")}
     actual={p.name for p in FILES.iterdir() if p.is_file()}
     missing=expected-actual
+    size_mismatch=0
+    hash_mismatch=0
+    verify_hash=os.environ.get("OT_CHECK_HASH","0")=="1"
+    for row in conn.execute("SELECT id,size,sha256 FROM files"):
+        path=FILES/row["id"]
+        if not path.is_file():
+            continue
+        if path.stat().st_size!=row["size"]:
+            size_mismatch+=1
+        if verify_hash and row["sha256"] and stream_sha256(path)!=row["sha256"]:
+            hash_mismatch+=1
     admins=conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]
     free=shutil.disk_usage(FILES).free
-    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} active_admins={admins} free_bytes={free}")
-    if check!="ok" or missing or admins<1 or free<16*1024**2:
+    av_required=os.environ.get("OT_AV_REQUIRED","0")=="1"
+    scanner_missing=av_required and not shutil.which("clamdscan")
+    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} size_errors={size_mismatch} hash_errors={hash_mismatch} av_required={int(av_required)} scanner_missing={int(bool(scanner_missing))} active_admins={admins} free_bytes={free}")
+    if check!="ok" or missing or size_mismatch or hash_mismatch or scanner_missing or admins<1 or free<16*1024**2:
         raise SystemExit(2)
 
 def cli():

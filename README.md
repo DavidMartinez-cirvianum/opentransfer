@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.6.0 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.1 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -122,3 +122,11 @@ La opción de acceso a archivos ajenos también se aplica a la papelera. Los per
 ## ACL de archivos y carpetas (v1)
 
 Los permisos por archivo y carpeta son **Lector** (visualizar/descargar), **Editor** (además renombrar) y **Gestor** (además compartir/eliminar). Los permisos de carpetas se heredan a las subcarpetas, con opción de compartir con usuarios o grupos desde `/folders/permissions?folder=...`. La autorización se comprueba en el backend para descargas, cambios, eliminaciones y enlaces. El propietario conserva control total; un administrador tiene acceso a documentos ajenos solo si está permitido por la política de la instancia. Los permisos legados de 0.6 siguen dando acceso de lectura para conservar compatibilidad.
+
+## V1 — Integridad y antivirus
+
+A partir de `1.0.0-rc.1`, las subidas nuevas registran su checksum SHA-256. Los archivos heredados mantienen el hash vacío hasta reprocesarlos. `sudo opentransfer-admin doctor` verifica al menos el tamaño; para leer y verificar hashes de todos los archivos habilita `OT_CHECK_HASH=1` en la configuración del servicio y ejecútalo (puede consumir mucho I/O).
+
+Para activar el escaneo **obligatorio** de todos los archivos nuevos con ClamAV en instalaciones nativas, ejecuta `sudo opentransfer-enable-antivirus`. Requiere firmas descargadas y el servicio clamd operativo. Cuando `OT_AV_REQUIRED=1`, un archivo infectado o un error del escáner impide que se guarde la subida (fail-closed). Esto no es una certificación antivirus; no descarga ni revisa automáticamente archivos anteriores.
+
+La instalación nativa configura un timer de **backup diario offline** (detiene momentáneamente el servicio); conserva un máximo de `OT_BACKUP_KEEP` archivos. No es una copia externa: transfiere backups cifrados fuera del servidor y prueba restauraciones.

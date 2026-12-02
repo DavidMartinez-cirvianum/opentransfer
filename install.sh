@@ -47,6 +47,8 @@ ensure_config OT_TRUST_PROXY 0
 ensure_config OT_TRUSTED_HOSTS ""
 ensure_config OT_BACKUP_KEEP 7
 ensure_config OT_WORKERS 2
+ensure_config OT_AV_REQUIRED 0
+ensure_config OT_CHECK_HASH 0
 chown root:root "$CONFIG"
 chmod 600 "$CONFIG"
 set -a
@@ -64,7 +66,7 @@ PY
 CHECK_IP="$OT_BIND"
 [[ "$CHECK_IP" != 0.0.0.0 ]] || CHECK_IP=127.0.0.1
 VERSION="$(cat VERSION)"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || exit 1
 RELEASE="$(mktemp -d "$ROOT/releases/$VERSION.XXXXXXXX")"
 chmod 755 "$RELEASE"
 install -m 0644 app.py requirements.txt VERSION "$RELEASE/"
@@ -84,8 +86,12 @@ fi
 install -m 0644 deploy/opentransfer.service /etc/systemd/system/opentransfer.service
 install -m 0644 deploy/opentransfer-maintenance.service /etc/systemd/system/opentransfer-maintenance.service
 install -m 0644 deploy/opentransfer-maintenance.timer /etc/systemd/system/opentransfer-maintenance.timer
+install -m 0644 deploy/opentransfer-backup.service /etc/systemd/system/opentransfer-backup.service
+install -m 0644 deploy/opentransfer-backup.timer /etc/systemd/system/opentransfer-backup.timer
 install -m 0755 deploy/opentransfer-admin /usr/local/sbin/opentransfer-admin
 install -m 0755 setup-https.sh /usr/local/sbin/opentransfer-setup-https
+install -m 0755 backup.sh /usr/local/sbin/opentransfer-backup
+install -m 0755 enable-antivirus.sh /usr/local/sbin/opentransfer-enable-antivirus
 switch_release() {
   ln -s "$1" "$ROOT/current.next"
   mv -Tf "$ROOT/current.next" "$ROOT/current"
@@ -94,6 +100,7 @@ rm -f "$ROOT/current.next"
 switch_release "$RELEASE"
 systemctl daemon-reload
 systemctl enable --now opentransfer-maintenance.timer
+systemctl enable --now opentransfer-backup.timer
 ok=0
 if systemctl enable opentransfer.service && systemctl restart opentransfer.service; then
   for ((i=0;i<30;i++)); do

@@ -41,3 +41,9 @@ DNS must already point to the server and inbound TCP 80/443 must be reachable. T
 ## Incident actions
 
 Compromised user: disable the account in Administration; its server-side sessions become unusable. Compromised administrator: use another administrator to disable it, or reset an admin locally with `sudo opentransfer-admin reset-admin`. Compromised public link/request: revoke it immediately. Host compromise: rotate `OT_SECRET`, reset credentials/MFA, invalidate external links/requests, restore from a known-good backup and investigate before returning service.
+
+## Almacenamiento íntegro y antivirus
+
+Archivos nuevos: SHA-256 en SQLite. El comando `doctor` valida tamaño; con `OT_CHECK_HASH=1` se valida el hash (desactivar después de una verificación grande si consume demasiado I/O). ClamAV es opcional, pero `OT_AV_REQUIRED=1` hace fallar cada subida cuando el escáner no puede comprobarla. Actívalo con `sudo opentransfer-enable-antivirus` tras instalar firmas. Para exigir escaneo retroactivo, incorpora una campaña separada de revisión del almacén: esta versión no la automatiza.
+
+El timer `opentransfer-backup.timer` realiza backups consistentes y retenidos. Cada backup detiene temporalmente el servicio; verifica `sudo systemctl list-timers` y copia copias fuera del host. El resultado de `tar -tzf` valida integridad de la compresión, no garantiza restauración funcional: prueba una restauración aislada.

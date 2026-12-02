@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily OpenTransfer consistent backup
+
+[Timer]
+OnCalendar=*-*-* 02:10:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

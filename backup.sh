@@ -17,7 +17,7 @@ trap restart EXIT
 systemctl stop opentransfer.service
 target="/var/backups/opentransfer/opentransfer-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 tmp="$(mktemp /var/backups/opentransfer/.backup.XXXXXXXX)"
-if tar -czf "$tmp" -C / etc/opentransfer var/lib/opentransfer/data var/lib/opentransfer/files; then
+if tar -czf "$tmp" -C / etc/opentransfer var/lib/opentransfer/data var/lib/opentransfer/files && tar -tzf "$tmp" >/dev/null; then
   mv "$tmp" "$target"
 else
   rm -f "$tmp"
