@@ -148,7 +148,14 @@ class Tests(unittest.TestCase):
         settings.pop("allow_direct_sharing")
         self.assertEqual(self.post(admin,"/admin/settings",settings,"/admin/settings").status_code,302)
         self.assertEqual(bob.get(path+"/download").status_code,403)
+        settings["allow_direct_sharing"]="on"
+        settings["admin_file_access"]="on"
+        self.assertEqual(self.post(admin,"/admin/settings",settings,"/admin/settings").status_code,302)
+        settings.pop("admin_file_access")
+        self.assertEqual(self.post(admin,"/admin/settings",settings,"/admin/settings").status_code,302)
+        self.assertEqual(admin.get(path+"/download").status_code,403)
         self.assertEqual(self.c.get("/account/mfa/qr.svg").status_code,401)
+        self.assertEqual(bob.get("/s/nonexistent").status_code,404)
         self.assertEqual(alice.get("/account/mfa/qr.svg").status_code,404)
         self.assertEqual(self.post(alice,"/account",{"current":"test-password-123","action":"mfa_start"},"/account").status_code,302)
         qr=alice.get("/account/mfa/qr.svg")

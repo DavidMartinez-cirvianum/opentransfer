@@ -116,3 +116,5 @@ Cada usuario puede vincular Google Authenticator, Microsoft Authenticator o apps
 Nueva experiencia de navegación, inspirada en los principios de diseño de herramientas de escritura modernas: fondo cálido, tipografía serena, jerarquía clara, botones discretos, tarjetas y vistas adaptables. Incluye barras laterales, búsqueda, indicadores de cuota, vistas de permisos, centro de seguridad, formulario de MFA mediante QR local y panel de políticas. No depende de CDN, fuentes externas ni servicios de terceros.
 
 Tema claro y oscuro configurable por usuario en el navegador (localStorage). La aplicación no incorpora JavaScript remoto. La interfaz oculta acciones deshabilitadas cuando es posible; la autorización real se valida siempre en el backend.
+
+La opción de acceso a archivos ajenos también se aplica a la papelera. Los permisos revocados se pueden quitar aunque la creación de nuevas comparticiones esté desactivada.

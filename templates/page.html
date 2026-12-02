@@ -36,7 +36,7 @@
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
 </svg>
 
-{% if user %}
+{% if user and page not in ('shared','receive','received') %}
 <div class="shell">
   <div class="sidebar-scrim" data-close-menu></div>
   <aside class="sidebar" id="app-sidebar">

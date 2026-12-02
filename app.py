@@ -682,7 +682,7 @@ def trash_page():
             row=conn.execute("SELECT f.* FROM files f JOIN trash t ON t.file_id=f.id WHERE f.id=?",(fid,)).fetchone()
             if not row:
                 abort(404)
-            if row["owner"]!=g.user["id"] and g.user["role"]!="admin":
+            if row["owner"]!=g.user["id"] and (g.user["role"]!="admin" or not policy("admin_file_access")):
                 abort(403)
             if action=="restore":
                 conn.execute("DELETE FROM trash WHERE file_id=?",(fid,))
@@ -696,7 +696,7 @@ def trash_page():
             (FILES/fid).unlink(missing_ok=True)
         return redirect(url_for("trash_page"))
     rows=db().execute("""SELECT f.*,t.deleted FROM files f JOIN trash t ON t.file_id=f.id
-        WHERE f.owner=? OR ?='admin' ORDER BY t.deleted DESC""",(g.user["id"],g.user["role"])).fetchall()
+        WHERE f.owner=? OR (?=1 AND ?='admin') ORDER BY t.deleted DESC""",(g.user["id"],int(policy("admin_file_access")),g.user["role"])).fetchall()
     return render_template("page.html",page="trash",files=rows)
 
 @app.get("/admin/audit.csv")
@@ -750,7 +750,8 @@ def manage(fid):
             (FILES/fid).unlink(missing_ok=True)
             return redirect(url_for("home"))
         elif action in ("grant_user","ungrant_user"):
-            gate("allow_direct_sharing")
+            if action=="grant_user":
+                gate("allow_direct_sharing")
             uid=integer(request.form.get("uid"),1,2**31-1)
             with tx() as conn:
                 if not conn.execute("SELECT 1 FROM users WHERE id=? AND enabled=1",(uid,)).fetchone():
@@ -761,7 +762,8 @@ def manage(fid):
                     conn.execute("DELETE FROM direct_grants WHERE file_id=? AND user_id=?",(fid,uid))
                 audit(action,fid)
         elif action in ("grant","ungrant"):
-            gate("allow_group_sharing")
+            if action=="grant":
+                gate("allow_group_sharing")
             gid = integer(request.form.get("group"),1,2**31-1)
             with tx() as conn:
                 if not conn.execute("SELECT 1 FROM groups WHERE id=?", (gid,)).fetchone():
