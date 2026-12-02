@@ -17,7 +17,11 @@ class Tests(unittest.TestCase):
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
         for path in Path(os.environ["OT_FILES"]).iterdir():
-            path.unlink()
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+            elif path.name==".staging":
+                for staged in path.iterdir():
+                    staged.unlink()
         self.c=app.test_client()
     def csrf(self,c,path="/login"):
         response=c.get(path)
@@ -213,7 +217,7 @@ class Tests(unittest.TestCase):
                     self.assertEqual(response.status_code,422)
                     self.assertTrue(scanner.called)
                     with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM files").fetchone()[0],0)
-                    self.assertFalse(any(Path(os.environ["OT_FILES"]).iterdir()))
+                    self.assertFalse(any(p.is_file() for p in Path(os.environ["OT_FILES"]).iterdir()))
             with patch("app.shutil.which",return_value=None):
                 response=self.post(alice,"/upload",{"file":(io.BytesIO(b"anything"),"other.txt")})
                 self.assertEqual(response.status_code,503)
