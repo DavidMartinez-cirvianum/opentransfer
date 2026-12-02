@@ -3,7 +3,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 10001 --create-home ot && mkdir -p /data /files && chown ot:ot /data /files
-COPY --chown=ot:ot app.py /app/
+COPY --chown=ot:ot app.py VERSION /app/
 COPY --chown=ot:ot templates /app/templates
 COPY --chown=ot:ot static /app/static
 USER ot

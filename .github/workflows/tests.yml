@@ -17,6 +17,7 @@ jobs:
       - run: python -m pip install pip-audit && pip-audit -r requirements.txt
       - run: bash -n install.sh backup.sh install-docker.sh backup-docker.sh setup-https.sh enable-antivirus.sh release-check.sh deploy/opentransfer-admin deploy/opentransfer-restore
       - run: docker build -t opentransfer:test .
+      - run: docker run --rm -e OT_SECRET=long-test-secret-for-ci-not-production-123456 opentransfer:test python -c "from app import app; assert app.test_client().get('/healthz').status_code == 200"
   native:
     runs-on: ubuntu-latest
     steps:

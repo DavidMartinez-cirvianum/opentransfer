@@ -164,3 +164,5 @@ sudo opentransfer-release-check --production
 ```
 
 El modo `--production` comprueba servicio, datos, backups locales recientes, cifrado HTTPS en el proxy, cookies, hosts confiables, antivirus operativo y MFA de administradores. **No comprueba** copias externas, recuperación ante desastres, seguridad de una configuración Nginx personalizada, escaneo retroactivo ni cumplimiento legal. Los errores devuelven exit code distinto de cero; los pendientes requieren revisión humana.
+
+La imagen Docker alternativa también dispone de prueba de arranque real; Linux con systemd sigue siendo el método recomendado. En Docker establece OT_MFA_KEY opcional de 32+ caracteres para separar la clave TOTP del secreto de sesión.
