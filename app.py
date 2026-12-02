@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from getpass import getpass
 
 import pyotp
+import qrcode
+from qrcode.image.svg import SvgPathImage
 from flask import Response, Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS recovery_codes (
  code_hash TEXT NOT NULL, created INTEGER NOT NULL,
  PRIMARY KEY(user_id,code_hash)
 );
+CREATE TABLE IF NOT EXISTS site_settings (key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
  scope TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
  PRIMARY KEY(scope,bucket)
@@ -173,7 +176,7 @@ def csrf():
 
 @app.context_processor
 def common():
-    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt, "version": APP_VERSION}
+    return {"csrf": csrf, "user": g.get("user"), "fmt": fmt, "sizefmt": sizefmt, "version": APP_VERSION,"policies":policies()}
 
 @app.before_request
 def guard():
@@ -198,6 +201,10 @@ def guard():
         actual = request.form.get("csrf", "")
         if not expected or not hmac.compare_digest(expected.encode(), actual.encode()):
             abort(400, "Solicitud no válida (CSRF). Recarga la página.")
+    if g.user and not g.user["totp"] and policy("require_mfa") and request.endpoint not in ("account","logout","mfa_qr"):
+        if request.method in ("GET","HEAD"):
+            return redirect(url_for("account"))
+        abort(403,"Activa MFA para utilizar esta instancia.")
 
 @app.after_request
 def headers(response):
@@ -220,11 +227,58 @@ def fmt(ts):
 def sizefmt(n):
     return f"{n / 1024**2:.2f} MiB" if n >= 1024**2 else f"{n / 1024:.1f} KiB"
 
+# Security policies are persisted in SQLite and applied to every request.
+POLICY_BOOL = {
+    "require_mfa": ("Exigir MFA a todos los usuarios",False),
+    "require_admin_mfa": ("Exigir MFA para administración",False),
+    "allow_uploads": ("Permitir subir archivos internos",True),
+    "allow_direct_sharing": ("Compartir directamente con usuarios",True),
+    "allow_group_sharing": ("Compartir con grupos",True),
+    "allow_public_links": ("Habilitar enlaces públicos",True),
+    "require_link_password": ("Exigir contraseña en enlaces públicos",False),
+    "allow_file_requests": ("Permitir solicitudes externas",True),
+    "require_request_password": ("Exigir contraseña en solicitudes externas",False),
+    "admin_file_access": ("Permitir a administradores leer archivos ajenos",True)
+}
+POLICY_INT = {
+    "max_link_days": ("Duración máxima de enlaces (días)",1,365,30),
+    "max_request_days": ("Duración máxima de solicitudes (días)",1,90,30),
+    "max_upload_mb": ("Subida máxima por petición (MiB)",1,max(1,MAX_BYTES//(1024**2)),min(1024,max(1,MAX_BYTES//(1024**2)))),
+    "default_quota_mib": ("Cuota inicial de nuevos usuarios (MiB)",1,1048576,10240)
+}
+POLICY_DEFAULTS={key:default for key,(_,default) in POLICY_BOOL.items()}
+POLICY_DEFAULTS.update({key:v[3] for key,v in POLICY_INT.items()})
+POLICY_DEFAULTS["workspace_name"]="OpenTransfer"
+
+def policies():
+    if "_policies" not in g:
+        out=POLICY_DEFAULTS.copy()
+        for row in db().execute("SELECT key,value FROM site_settings"):
+            key,val=row["key"],row["value"]
+            if key in POLICY_BOOL: out[key]=(val=="1")
+            elif key in POLICY_INT:
+                try:
+                    num=int(val)
+                    if POLICY_INT[key][1]<=num<=POLICY_INT[key][2]:out[key]=num
+                except ValueError: pass
+            elif key=="workspace_name":out[key]=val
+        g._policies=out
+    return g._policies
+
+def policy(key):
+    return policies()[key]
+
+def gate(key):
+    if not policy(key):
+        abort(403,"Operación deshabilitada por la política del servidor.")
+
 def auth(admin=False):
     if not g.user:
         abort(401)
     if admin and g.user["role"] != "admin":
         abort(403)
+    if admin and policy("require_admin_mfa") and not g.user["totp"]:
+        abort(403,"Activa MFA en tu cuenta antes de administrar.")
 
 def username_valid(name):
     return bool(re.fullmatch(r"[a-zA-Z0-9_.-]{3,48}", name))
@@ -382,11 +436,11 @@ def home():
     rows = db().execute("""
         SELECT DISTINCT f.*,u.username AS owner_name FROM files f JOIN users u ON u.id=f.owner
         WHERE NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
-        AND (f.owner=? OR ?='admin' OR EXISTS (
+        AND (f.owner=? OR (?=1 AND ?='admin') OR (?=1 AND EXISTS (
           SELECT 1 FROM grants a JOIN members m ON m.group_id=a.group_id
-          WHERE a.file_id=f.id AND m.user_id=?) OR EXISTS (
-          SELECT 1 FROM direct_grants d WHERE d.file_id=f.id AND d.user_id=?)) ORDER BY f.created DESC
-    """,(uid,g.user["role"],uid,uid)).fetchall()
+          WHERE a.file_id=f.id AND m.user_id=?)) OR (?=1 AND EXISTS (
+          SELECT 1 FROM direct_grants d WHERE d.file_id=f.id AND d.user_id=?))) ORDER BY f.created DESC
+    """,(uid,int(policy("admin_file_access")),g.user["role"],int(policy("allow_group_sharing")),uid,int(policy("allow_direct_sharing")),uid)).fetchall()
     used = db().execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (uid,)).fetchone()[0]
     query = request.args.get("q","")[:200].casefold()
     view = request.args.get("view","all")
@@ -415,14 +469,17 @@ def get_file(fid, manage=False):
     row = db().execute("SELECT * FROM files WHERE id=? AND NOT EXISTS (SELECT 1 FROM trash WHERE file_id=files.id)", (fid,)).fetchone()
     if not row:
         abort(404)
-    if row["owner"] == g.user["id"] or g.user["role"] == "admin":
+    if row["owner"] == g.user["id"] or (g.user["role"] == "admin" and policy("admin_file_access")):
         return row
-    if not manage and db().execute("""SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id WHERE a.file_id=? AND m.user_id=?
-        UNION SELECT 1 FROM direct_grants WHERE file_id=? AND user_id=?""", (fid,g.user["id"],fid,g.user["id"])).fetchone():
+    if not manage and db().execute("""SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id
+        WHERE a.file_id=? AND m.user_id=? AND ?=1
+        UNION SELECT 1 FROM direct_grants WHERE file_id=? AND user_id=? AND ?=1""",
+        (fid,g.user["id"],int(policy("allow_group_sharing")),fid,g.user["id"],int(policy("allow_direct_sharing")))).fetchone():
         return row
     abort(403)
 
 def save_uploads(owner, folder, uploads, request_token=None):
+    gate("allow_file_requests" if request_token else "allow_uploads")
     if not uploads or any(not up.filename for up in uploads) or len(uploads)>50:
         abort(400,"Selecciona entre 1 y 50 archivos")
     if shutil.disk_usage(FILES).free < 16*1024**2:
@@ -444,7 +501,7 @@ def save_uploads(owner, folder, uploads, request_token=None):
                         break
                     count+=len(chunk)
                     total+=len(chunk)
-                    if total>MAX_BYTES:
+                    if total>min(MAX_BYTES,policy("max_upload_mb")*1024**2):
                         abort(413)
                     out.write(chunk)
                 out.flush()
@@ -519,14 +576,18 @@ def folder_delete():
 @app.route("/requests",methods=["GET","POST"])
 def requests_page():
     auth()
+    if request.method=="POST" and request.form.get("action")=="create":
+        gate("allow_file_requests")
     if request.method=="POST":
         action=request.form.get("action")
         if action=="create":
             title=name_valid(request.form.get("title",""),100)
             folder=folder_valid(request.form.get("folder",""))
-            days=integer(request.form.get("days"),1,90)
+            days=integer(request.form.get("days"),1,policy("max_request_days"))
             limit=integer(request.form.get("limit"),1,1048576)*1024**2
             password=request.form.get("password","")
+            if policy("require_request_password") and not password:
+                abort(400,"La política exige contraseña en las solicitudes.")
             if password and not password_valid(password):
                 abort(400,"Contraseña de 12 a 256 caracteres")
             token=secrets.token_urlsafe(32)
@@ -545,6 +606,7 @@ def requests_page():
 
 @app.route("/r/<token>",methods=["GET","POST"])
 def receive(token):
+    gate("allow_file_requests")
     if len(token)>100:
         abort(404)
     req=db().execute("SELECT r.* FROM requests r JOIN users u ON u.id=r.owner WHERE token=? AND u.enabled=1",(token,)).fetchone()
@@ -688,6 +750,7 @@ def manage(fid):
             (FILES/fid).unlink(missing_ok=True)
             return redirect(url_for("home"))
         elif action in ("grant_user","ungrant_user"):
+            gate("allow_direct_sharing")
             uid=integer(request.form.get("uid"),1,2**31-1)
             with tx() as conn:
                 if not conn.execute("SELECT 1 FROM users WHERE id=? AND enabled=1",(uid,)).fetchone():
@@ -698,6 +761,7 @@ def manage(fid):
                     conn.execute("DELETE FROM direct_grants WHERE file_id=? AND user_id=?",(fid,uid))
                 audit(action,fid)
         elif action in ("grant","ungrant"):
+            gate("allow_group_sharing")
             gid = integer(request.form.get("group"),1,2**31-1)
             with tx() as conn:
                 if not conn.execute("SELECT 1 FROM groups WHERE id=?", (gid,)).fetchone():
@@ -708,9 +772,12 @@ def manage(fid):
                     conn.execute("DELETE FROM grants WHERE file_id=? AND group_id=?",(fid,gid))
                 audit(action,fid)
         elif action == "share":
-            days = integer(request.form.get("days"),1,365)
+            gate("allow_public_links")
+            days = integer(request.form.get("days"),1,policy("max_link_days"))
             limit = integer(request.form.get("limit"),0,100000)
             pw = request.form.get("password","")
+            if policy("require_link_password") and not pw:
+                abort(400,"La política exige contraseña en los enlaces públicos.")
             if pw and not password_valid(pw):
                 abort(400,"La contraseña debe tener entre 12 y 256 caracteres")
             token = secrets.token_urlsafe(32)
@@ -733,6 +800,7 @@ def manage(fid):
 
 @app.route("/s/<token>",methods=["GET","POST"])
 def shared(token):
+    gate("allow_public_links")
     if len(token)>100:
         abort(404)
     sql = """SELECT f.*,l.password AS link_password,l.expires,l.max_downloads,l.downloads
@@ -741,7 +809,7 @@ def shared(token):
     row = db().execute(sql,(token,)).fetchone()
     def valid(r):
         return r and r["expires"]>time.time() and (not r["max_downloads"] or r["downloads"]<r["max_downloads"])
-    if not valid(row):
+    if not valid(row) or (policy("require_link_password") and not row["link_password"]):
         abort(404,"Enlace caducado o no disponible")
     if request.method == "GET":
         return render_template("page.html",page="shared",file=row)
@@ -758,9 +826,26 @@ def shared(token):
         audit("shared_download",row["id"])
     return download_response(row)
 
+@app.get("/account/mfa/qr.svg")
+def mfa_qr():
+    auth()
+    secret=session.get("enroll")
+    if not secret or g.user["totp"] or session.get("enroll_at",0)+600<int(time.time()):
+        abort(404)
+    uri=pyotp.TOTP(secret).provisioning_uri(name=g.user["username"],issuer_name="OpenTransfer")
+    qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=8,border=4)
+    qr.add_data(uri)
+    qr.make(fit=True)
+    stream=io.BytesIO()
+    qr.make_image(image_factory=SvgPathImage).save(stream)
+    return Response(stream.getvalue(),mimetype="image/svg+xml")
+
 @app.route("/account",methods=["GET","POST"])
 def account():
     auth()
+    if session.get("enroll_at",0)+600<int(time.time()):
+        session.pop("enroll",None)
+        session.pop("enroll_at",None)
     if request.method == "POST":
         rate("account",15)
         if not check_password_hash(g.user["password"],request.form.get("current","")[:257]):
@@ -782,9 +867,12 @@ def account():
             if g.user["totp"]:
                 abort(400)
             session["enroll"] = pyotp.random_base32()
+            session["enroll_at"]=int(time.time())
         elif action == "mfa_enable":
             secret = session.get("enroll")
-            step = totp_step(secret,request.form.get("code","")) if secret else None
+            if not secret or session.get("enroll_at",0)+600<int(time.time()):
+                abort(400,"La configuración MFA caducó. Iníciala de nuevo.")
+            step = totp_step(secret,request.form.get("code",""))
             if g.user["totp"] or step is None:
                 abort(400,"Código inválido")
             with tx() as conn:
@@ -818,6 +906,31 @@ def account():
         return redirect(url_for("account"))
     return render_template("page.html",page="account",enroll=session.get("enroll"))
 
+@app.route("/admin/settings",methods=["GET","POST"])
+def admin_settings():
+    auth(True)
+    if request.method=="POST":
+        rate("admin_settings",10)
+        submitted=request.form.get("current_password","")
+        if len(submitted)>256 or not check_password_hash(g.user["password"],submitted):
+            abort(403,"Contraseña de administrador incorrecta.")
+        values={key:("1" if request.form.get(key)=="on" else "0") for key in POLICY_BOOL}
+        for key,(_,low,high,_) in POLICY_INT.items():
+            values[key]=str(integer(request.form.get(key),low,high))
+        values["workspace_name"]=name_valid(request.form.get("workspace_name",""),64)
+        if (values["require_admin_mfa"]=="1" or values["require_mfa"]=="1") and not g.user["totp"]:
+            abort(409,"Activa primero MFA en tu propia cuenta antes de exigirlo.")
+        with tx() as conn:
+            for key,value in values.items():
+                previous=str(int(policies()[key])) if key in POLICY_BOOL else str(policies()[key])
+                if previous!=value:
+                    conn.execute("INSERT INTO site_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,value))
+                    audit("policy_change",key+"="+value)
+        g.pop("_policies",None)
+        flash("Configuración guardada y aplicada.")
+        return redirect(url_for("admin_settings"))
+    return render_template("page.html",page="settings",policy_bool=POLICY_BOOL,policy_int=POLICY_INT,site=policies())
+
 @app.route("/admin",methods=["GET","POST"])
 def admin():
     auth(True)
@@ -829,7 +942,7 @@ def admin():
                     name = request.form.get("username","").strip().lower()
                     pw = request.form.get("password","")
                     role = request.form.get("role","user")
-                    quota = integer(request.form.get("quota"),1,1048576)*1024**2
+                    quota = integer(request.form.get("quota") or policy("default_quota_mib"),1,1048576)*1024**2
                     if not username_valid(name) or not password_valid(pw) or role not in ("admin","user"):
                         abort(400,"Usuario, contraseña o rol inválido")
                     conn.execute("INSERT INTO users(username,password,role,quota) VALUES(?,?,?,?)",(name,generate_password_hash(pw),role,quota))

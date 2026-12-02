@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.5.0 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 0.6.0 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -104,3 +104,9 @@ La suite usa una base y archivos temporales. No sustituye una auditoría de segu
 ## Estado de lanzamiento
 
 El repositorio incluye `SECURITY.md`, `CHANGELOG.md`, una guía operativa y un checklist de lanzamiento. Antes de vender el producto debes completar los puntos externos del checklist: dominio/HTTPS, backups off-host probados, monitorización, revisión de seguridad independiente, licencia comercial/open-source y revisión legal aplicable.
+
+## Configuración de seguridad y MFA (0.6)
+
+Administradores: `/admin/settings` contiene políticas persistentes en SQLite, auditadas y aplicadas por el servidor; exige reintroducir la contraseña. Pueden configurar MFA obligatorio, compartición, enlaces públicos, contraseña obligatoria, solicitudes externas, cuotas iniciales, duración de enlaces y límites de subida, además del nombre del espacio. El puerto, HTTPS y las claves continúan siendo configuración del servidor Linux.
+
+Cada usuario puede vincular Google Authenticator, Microsoft Authenticator o apps TOTP compatibles desde `/account` escaneando un QR generado localmente. Los códigos tienen 6 dígitos; no son notificaciones push.

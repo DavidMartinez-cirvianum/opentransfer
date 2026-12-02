@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts"):
+            for table in ("recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -101,7 +101,7 @@ class Tests(unittest.TestCase):
     def test_security_headers_and_health_version(self):
         r=self.c.get("/healthz")
         self.assertEqual(r.status_code,200)
-        self.assertEqual(r.json["version"],"0.5.0")
+        self.assertEqual(r.json["version"],"0.6.0")
         login=self.c.get("/login")
         self.assertIn("Content-Security-Policy",login.headers)
         self.assertEqual(login.headers["X-Frame-Options"],"DENY")
@@ -124,6 +124,40 @@ class Tests(unittest.TestCase):
         self.assertEqual(c2.post("/login",data={"username":"alice","password":"test-password-123","csrf":self.csrf(c2)}).status_code,302)
         self.assertEqual(c2.post("/mfa-login",data={"code":"abcde-f0123-45678-9abcd","csrf":self.csrf(c2,"/mfa-login")}).status_code,302)
         self.assertIn(b"C\xc3\xb3digo inv\xc3\xa1lido",c2.get("/mfa-login").data)
+
+    def test_security_policies_and_mfa_qr(self):
+        admin=self.login("admin")
+        alice=self.login("alice")
+        bob=self.login("bob")
+        fid=self.upload(alice)
+        path="/files/"+fid
+        self.assertEqual(self.post(bob,"/admin/settings",{"current_password":"test-password-123"}).status_code,403)
+        self.assertEqual(self.post(admin,"/admin/settings",{"current_password":"bad"},"/admin/settings").status_code,403)
+        settings={"current_password":"test-password-123","workspace_name":"Cirvianum","max_link_days":"2","max_request_days":"5",
+                  "max_upload_mb":"10","default_quota_mib":"500","allow_uploads":"on","allow_group_sharing":"on",
+                  "admin_file_access":"on","allow_file_requests":"on","allow_public_links":"on","require_link_password":"on"}
+        self.assertEqual(self.post(admin,"/admin/settings",settings,"/admin/settings").status_code,302)
+        self.assertIn(b"Cirvianum",admin.get("/admin/settings").data)
+        self.assertEqual(self.post(alice,path,{"action":"share","days":"3"},path).status_code,400)
+        self.assertEqual(self.post(alice,path,{"action":"share","days":"1"},path).status_code,400)
+        self.assertEqual(self.post(alice,path,{"action":"grant_user","uid":3},path).status_code,403)
+        settings["allow_direct_sharing"]="on"
+        self.assertEqual(self.post(admin,"/admin/settings",settings,"/admin/settings").status_code,302)
+        self.assertEqual(self.post(alice,path,{"action":"grant_user","uid":3},path).status_code,302)
+        self.assertEqual(bob.get(path+"/download").status_code,200)
+        settings.pop("allow_direct_sharing")
+        self.assertEqual(self.post(admin,"/admin/settings",settings,"/admin/settings").status_code,302)
+        self.assertEqual(bob.get(path+"/download").status_code,403)
+        self.assertEqual(self.c.get("/account/mfa/qr.svg").status_code,401)
+        self.assertEqual(alice.get("/account/mfa/qr.svg").status_code,404)
+        self.assertEqual(self.post(alice,"/account",{"current":"test-password-123","action":"mfa_start"},"/account").status_code,302)
+        qr=alice.get("/account/mfa/qr.svg")
+        self.assertEqual(qr.status_code,200)
+        self.assertIn(b"<svg",qr.data)
+        self.assertEqual(qr.mimetype,"image/svg+xml")
+        self.assertEqual(qr.headers["Cache-Control"],"no-store")
+        with alice.session_transaction() as sess:sess["enroll_at"]=0
+        self.assertEqual(alice.get("/account/mfa/qr.svg").status_code,404)
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
