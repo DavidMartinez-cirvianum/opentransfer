@@ -95,6 +95,7 @@ install -m 0755 setup-https.sh /usr/local/sbin/opentransfer-setup-https
 install -m 0755 backup.sh /usr/local/sbin/opentransfer-backup
 install -m 0755 enable-antivirus.sh /usr/local/sbin/opentransfer-enable-antivirus
 install -m 0755 deploy/opentransfer-restore /usr/local/sbin/opentransfer-restore
+install -m 0755 release-check.sh /usr/local/sbin/opentransfer-release-check
 switch_release() {
   ln -s "$1" "$ROOT/current.next"
   mv -Tf "$ROOT/current.next" "$ROOT/current"

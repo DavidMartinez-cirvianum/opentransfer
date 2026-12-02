@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0-rc.6
+- Automated native deployment checks: service, backups, TLS/proxy, MFA and antivirus.
+- Browser storage fallback and empty-file handling for resumable transfers.
+
 ## 1.0.0-rc.5 — V1 release candidate
 - Inherited file/folder ACL (viewer/editor/manager) and permission tests.
 - Fail-closed optional ClamAV scanning and SHA-256 integrity.

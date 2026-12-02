@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.5 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.6 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -155,3 +155,12 @@ La restauración **no es automática**: requiere confirmación explícita, valid
 ## Administración reforzada (rc.5)
 
 Administración permite cambiar el rol de un usuario entre usuario y administrador con confirmación de contraseña (nunca el rol propio) y revocar sus sesiones. Los cambios de rol invalidan sesiones existentes. En «Mi seguridad» se muestra actividad reciente (últimos 25 eventos propios, incluidos IP de login); los registros de auditoría se conservan por defecto 365 días, configurable solo por root mediante `OT_AUDIT_RETENTION_DAYS` (mínimo 30).
+
+## Comprobación para piloto/producción (rc.6)
+
+```bash
+sudo opentransfer-release-check --local
+sudo opentransfer-release-check --production
+```
+
+El modo `--production` comprueba servicio, datos, backups locales recientes, cifrado HTTPS en el proxy, cookies, hosts confiables, antivirus operativo y MFA de administradores. **No comprueba** copias externas, recuperación ante desastres, seguridad de una configuración Nginx personalizada, escaneo retroactivo ni cumplimiento legal. Los errores devuelven exit code distinto de cero; los pendientes requieren revisión humana.

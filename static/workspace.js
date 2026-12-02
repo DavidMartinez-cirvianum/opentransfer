@@ -1,7 +1,12 @@
 "use strict";
 (() => {
   const root=document.documentElement;
-  const savedTheme=localStorage.getItem("openTransferTheme");
+  const safeStorage={
+    get(key){try{return localStorage.getItem(key);}catch{return null;}},
+    set(key,value){try{localStorage.setItem(key,value);}catch{}},
+    remove(key){try{safeStorage.remove(key);}catch{}}
+  };
+  const savedTheme=safeStorage.get("openTransferTheme");
   if(savedTheme==="dark" || savedTheme==="light") root.dataset.theme=savedTheme;
   const $=(selector,scope=document)=>scope.querySelector(selector);
   const $$=(selector,scope=document)=>Array.from(scope.querySelectorAll(selector));
@@ -18,7 +23,7 @@
   $("[data-theme-button]")?.addEventListener("click",()=>{
     const dark=root.dataset.theme==="dark";
     root.dataset.theme=dark?"light":"dark";
-    localStorage.setItem("openTransferTheme",root.dataset.theme);
+    safeStorage.set("openTransferTheme",root.dataset.theme);
   });
   $$("[data-confirm]").forEach(button=>button.addEventListener("click",event=>{
     if(!window.confirm(button.dataset.confirm||"¿Confirmar acción?"))event.preventDefault();
@@ -81,9 +86,18 @@
           return json;
         };
         for(const file of files){
+          if(file.size===0){
+            const empty=new FormData();
+            empty.append("csrf",csrf);
+            empty.append("folder",folder);
+            empty.append("file",file,file.name);
+            const response=await fetch("/upload",{method:"POST",body:empty,credentials:"same-origin"});
+            if(!response.ok)throw Error("No se pudo subir el archivo vacío.");
+            continue;
+          }
           const key="ot-resume:"+[file.name,file.size,file.lastModified,folder].join(":");
           let upload=null;
-          const previous=localStorage.getItem(key);
+          const previous=safeStorage.get(key);
           if(previous){
             try{
               const response=await fetch("/uploads/"+previous+"/status",{credentials:"same-origin"});
@@ -100,7 +114,7 @@
             formData.append("size",String(file.size));
             formData.append("folder",folder);
             upload=await api("/uploads/start",formData);
-            localStorage.setItem(key,upload.id);
+            safeStorage.set(key,upload.id);
           }
           let offset=upload.offset;
           while(offset<file.size){

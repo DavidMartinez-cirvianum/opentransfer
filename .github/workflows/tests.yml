@@ -12,9 +12,10 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python -m compileall -q app.py restore_backup.py
+      - run: node --check static/workspace.js
       - run: python -m unittest discover -s tests -v
       - run: python -m pip install pip-audit && pip-audit -r requirements.txt
-      - run: bash -n install.sh backup.sh install-docker.sh backup-docker.sh setup-https.sh enable-antivirus.sh deploy/opentransfer-admin deploy/opentransfer-restore
+      - run: bash -n install.sh backup.sh install-docker.sh backup-docker.sh setup-https.sh enable-antivirus.sh release-check.sh deploy/opentransfer-admin deploy/opentransfer-restore
       - run: docker build -t opentransfer:test .
   native:
     runs-on: ubuntu-latest
@@ -35,6 +36,7 @@ jobs:
           sudo test -f /var/lib/opentransfer/data/opentransfer.db
           sudo opentransfer-admin doctor
           sudo opentransfer-admin maintain
+          sudo opentransfer-release-check --local
           sudo systemctl is-active --quiet opentransfer-maintenance.timer
           sudo systemctl is-active --quiet opentransfer-backup.timer
           sudo test -x /usr/local/sbin/opentransfer-backup

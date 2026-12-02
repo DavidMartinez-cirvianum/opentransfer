@@ -33,3 +33,7 @@ This file separates what the repository can enforce from business decisions that
 - [ ] Define a supported versions policy and an emergency update channel.
 
 A checked technical list does not certify regulatory compliance or eliminate security risk.
+
+## Gate command
+
+Run `sudo opentransfer-release-check --production` after configuring your server, then manually complete the unautomated items above. The tool checks selected local configuration only: passing it does not prove security, compliance, or uptime.
