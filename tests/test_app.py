@@ -105,7 +105,7 @@ class Tests(unittest.TestCase):
     def test_security_headers_and_health_version(self):
         r=self.c.get("/healthz")
         self.assertEqual(r.status_code,200)
-        self.assertEqual(r.json["version"],"1.0.0-rc.3")
+        self.assertEqual(r.json["version"],__import__("app").APP_VERSION)
         login=self.c.get("/login")
         self.assertIn("Content-Security-Policy",login.headers)
         self.assertEqual(login.headers["X-Frame-Options"],"DENY")
