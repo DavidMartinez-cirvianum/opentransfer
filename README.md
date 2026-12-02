@@ -2,7 +2,7 @@
 
 **Your files. Your server. Your control.**
 
-Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.1 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
+Aplicación web autoalojada de transferencia y almacenamiento de archivos. Versión 1.0.0-rc.2 · **Launch Candidate**: versión inicial funcional prevista para pruebas en una sola instancia. No es una suite empresarial auditada.
 
 ## Instalación nativa (recomendada)
 
@@ -130,3 +130,9 @@ A partir de `1.0.0-rc.1`, las subidas nuevas registran su checksum SHA-256. Los 
 Para activar el escaneo **obligatorio** de todos los archivos nuevos con ClamAV en instalaciones nativas, ejecuta `sudo opentransfer-enable-antivirus`. Requiere firmas descargadas y el servicio clamd operativo. Cuando `OT_AV_REQUIRED=1`, un archivo infectado o un error del escáner impide que se guarde la subida (fail-closed). Esto no es una certificación antivirus; no descarga ni revisa automáticamente archivos anteriores.
 
 La instalación nativa configura un timer de **backup diario offline** (detiene momentáneamente el servicio); conserva un máximo de `OT_BACKUP_KEEP` archivos. No es una copia externa: transfiere backups cifrados fuera del servidor y prueba restauraciones.
+
+## MFA protegido (rc.2)
+
+Las nuevas claves TOTP se cifran con Fernet (cifrado autenticado) en la base de datos. El secreto de enrolamiento se conserva en SQLite solo 10 minutos, no en la cookie Flask, y se elimina al completar el proceso. `opentransfer-admin maintain` migra claves TOTP anteriores que estuvieran en claro. El instalador nativo genera `OT_MFA_KEY` en la configuración root-owned; en Docker sin `OT_MFA_KEY` se usa una clave derivada de `OT_SECRET` (conserva esa clave: perderla impide descifrar MFA).
+
+El cifrado protege contra un robo de **solo la base de datos**, no contra la toma del servidor o del proceso de aplicación. Las contraseñas siguen almacenadas con hash y los códigos de recuperación se guardan mediante HMAC de un solo uso.

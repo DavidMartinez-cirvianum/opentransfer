@@ -47,3 +47,7 @@ Compromised user: disable the account in Administration; its server-side session
 Archivos nuevos: SHA-256 en SQLite. El comando `doctor` valida tamaño; con `OT_CHECK_HASH=1` se valida el hash (desactivar después de una verificación grande si consume demasiado I/O). ClamAV es opcional, pero `OT_AV_REQUIRED=1` hace fallar cada subida cuando el escáner no puede comprobarla. Actívalo con `sudo opentransfer-enable-antivirus` tras instalar firmas. Para exigir escaneo retroactivo, incorpora una campaña separada de revisión del almacén: esta versión no la automatiza.
 
 El timer `opentransfer-backup.timer` realiza backups consistentes y retenidos. Cada backup detiene temporalmente el servicio; verifica `sudo systemctl list-timers` y copia copias fuera del host. El resultado de `tar -tzf` valida integridad de la compresión, no garantiza restauración funcional: prueba una restauración aislada.
+
+## Protección de claves TOTP
+
+No pierdas `OT_MFA_KEY`: queda en `/etc/opentransfer/instance.env` y entra en el backup consistente. Es independiente del secreto Flask en nuevas instalaciones nativas. Nunca copies claves de producción a tickets de soporte. `doctor` informa si alguna clave TOTP cifrada no puede descifrarse. La rotación de `OT_MFA_KEY` requiere re-cifrar todos los registros antes de cambiarla; no se hace automáticamente.

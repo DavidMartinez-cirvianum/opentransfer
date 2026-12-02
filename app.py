@@ -3,6 +3,7 @@ import re
 import sys
 import time
 import secrets
+import base64
 import sqlite3
 import hmac
 import hashlib
@@ -23,6 +24,7 @@ from qrcode.image.svg import SvgPathImage
 from flask import Response, Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
+from cryptography.fernet import Fernet, InvalidToken
 
 DATA = Path(os.environ.get("OT_DATA", "/data"))
 FILES = Path(os.environ.get("OT_FILES", "/files"))
@@ -47,6 +49,25 @@ if os.environ.get("OT_TRUST_PROXY","0")=="1":
     app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1,x_host=1,x_port=1)
 if len(app.secret_key) < 32:
     raise RuntimeError("OT_SECRET must contain at least 32 characters")
+# A separate root-owned MFA key is preferable; the OT_SECRET fallback keeps Docker usable.
+mfa_key=os.environ.get("OT_MFA_KEY") or app.secret_key
+if len(mfa_key)<32:
+    raise RuntimeError("OT_MFA_KEY must contain at least 32 characters")
+MFA_CIPHER=Fernet(base64.urlsafe_b64encode(hashlib.sha256(("opentransfer-mfa-v1:"+mfa_key).encode()).digest()))
+
+def protect_totp(secret):
+    return "fernet:"+MFA_CIPHER.encrypt(secret.encode("ascii")).decode("ascii")
+
+def reveal_totp(secret):
+    if not secret:
+        return None
+    if secret.startswith("fernet:"):
+        try:
+            return MFA_CIPHER.decrypt(secret[7:].encode("ascii")).decode("ascii")
+        except (InvalidToken,ValueError,UnicodeDecodeError):
+            return None
+    # Backward compatibility: existing records are migrated to encryption during maintenance.
+    return secret
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -108,6 +129,10 @@ CREATE TABLE IF NOT EXISTS requests (
  password TEXT
 );
 CREATE INDEX IF NOT EXISTS direct_grants_user_idx ON direct_grants(user_id);
+CREATE TABLE IF NOT EXISTS mfa_enrollments (
+ user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ secret TEXT NOT NULL, expires INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS recovery_codes (
  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
  code_hash TEXT NOT NULL, created INTEGER NOT NULL,
@@ -384,8 +409,11 @@ def login_user(row):
 def totp_step(secret, code):
     if not re.fullmatch(r"[0-9]{6}", code):
         return None
+    actual=reveal_totp(secret)
+    if actual is None:
+        return None
     now = int(time.time()) // 30
-    totp = pyotp.TOTP(secret)
+    totp = pyotp.TOTP(actual)
     for step in (now, now-1, now+1):
         if hmac.compare_digest(totp.at(step*30), code):
             return step
@@ -1039,8 +1067,11 @@ def shared(token):
 @app.get("/account/mfa/qr.svg")
 def mfa_qr():
     auth()
-    secret=session.get("enroll")
-    if not secret or g.user["totp"] or session.get("enroll_at",0)+600<int(time.time()):
+    row=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
+    if not row or g.user["totp"]:
+        abort(404)
+    secret=reveal_totp(row["secret"])
+    if not secret:
         abort(404)
     uri=pyotp.TOTP(secret).provisioning_uri(name=g.user["username"],issuer_name="OpenTransfer")
     qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=8,border=4)
@@ -1053,9 +1084,9 @@ def mfa_qr():
 @app.route("/account",methods=["GET","POST"])
 def account():
     auth()
-    if session.get("enroll_at",0)+600<int(time.time()):
-        session.pop("enroll",None)
-        session.pop("enroll_at",None)
+    # Discard enrollment secrets held by older, readable Flask session cookies.
+    session.pop("enroll",None)
+    session.pop("enroll_at",None)
     if request.method == "POST":
         rate("account",15)
         if not check_password_hash(g.user["password"],request.form.get("current","")[:257]):
@@ -1076,17 +1107,25 @@ def account():
         if action == "mfa_start":
             if g.user["totp"]:
                 abort(400)
-            session["enroll"] = pyotp.random_base32()
-            session["enroll_at"]=int(time.time())
+            secret=pyotp.random_base32()
+            with tx() as conn:
+                conn.execute("""INSERT INTO mfa_enrollments(user_id,secret,expires) VALUES(?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret,expires=excluded.expires""",
+                (g.user["id"],protect_totp(secret),int(time.time())+600))
+                audit("mfa_enrollment_started")
         elif action == "mfa_enable":
-            secret = session.get("enroll")
-            if not secret or session.get("enroll_at",0)+600<int(time.time()):
+            pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
+            if not pending or g.user["totp"]:
                 abort(400,"La configuración MFA caducó. Iníciala de nuevo.")
-            step = totp_step(secret,request.form.get("code",""))
-            if g.user["totp"] or step is None:
+            secret=reveal_totp(pending["secret"])
+            if not secret:
+                abort(400,"No se puede descifrar la configuración MFA.")
+            step=totp_step(secret,request.form.get("code",""))
+            if step is None:
                 abort(400,"Código inválido")
             with tx() as conn:
-                conn.execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=?", (secret,step,g.user["id"]))
+                conn.execute("UPDATE users SET totp=?,last_totp=?,version=version+1 WHERE id=?", (protect_totp(secret),step,g.user["id"]))
+                conn.execute("DELETE FROM mfa_enrollments WHERE user_id=?",(g.user["id"],))
                 codes=new_recovery_codes(conn,g.user["id"])
                 audit("mfa_enabled")
             session.clear()
@@ -1114,7 +1153,9 @@ def account():
         else:
             abort(400)
         return redirect(url_for("account"))
-    return render_template("page.html",page="account",enroll=session.get("enroll"))
+    pending=db().execute("SELECT secret FROM mfa_enrollments WHERE user_id=? AND expires>?",(g.user["id"],int(time.time()))).fetchone()
+    enroll=reveal_totp(pending["secret"]) if pending else None
+    return render_template("page.html",page="account",enroll=enroll)
 
 @app.route("/admin/settings",methods=["GET","POST"])
 def admin_settings():
@@ -1241,6 +1282,11 @@ def maintenance():
         conn.execute("DELETE FROM links WHERE expires<=?",(now,))
         conn.execute("DELETE FROM requests WHERE expires<=?",(now,))
         conn.execute("DELETE FROM attempts WHERE bucket<?",(now//300-2,))
+        conn.execute("DELETE FROM mfa_enrollments WHERE expires<=?",(now,))
+        # Upgrade legacy unencrypted MFA secrets in place without invalidating TOTP.
+        old=conn.execute("SELECT id,totp FROM users WHERE totp IS NOT NULL AND totp NOT LIKE 'fernet:%'").fetchall()
+        for row in old:
+            conn.execute("UPDATE users SET totp=? WHERE id=?",(protect_totp(row["totp"]),row["id"]))
         conn.execute("INSERT INTO audit(actor,action,detail,at) VALUES('system','maintenance',?,?)",(f"purged={len(doomed)}",now))
     for fid in doomed:
         (FILES/fid).unlink(missing_ok=True)
@@ -1265,12 +1311,14 @@ def doctor():
             size_mismatch+=1
         if verify_hash and row["sha256"] and stream_sha256(path)!=row["sha256"]:
             hash_mismatch+=1
+    invalid_mfa=sum(1 for row in conn.execute("SELECT totp FROM users WHERE totp IS NOT NULL")
+        if reveal_totp(row["totp"]) is None)
     admins=conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]
     free=shutil.disk_usage(FILES).free
     av_required=os.environ.get("OT_AV_REQUIRED","0")=="1"
     scanner_missing=av_required and not shutil.which("clamdscan")
-    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} size_errors={size_mismatch} hash_errors={hash_mismatch} av_required={int(av_required)} scanner_missing={int(bool(scanner_missing))} active_admins={admins} free_bytes={free}")
-    if check!="ok" or missing or size_mismatch or hash_mismatch or scanner_missing or admins<1 or free<16*1024**2:
+    print(f"version={APP_VERSION} db={check} files={len(expected)} missing={len(missing)} size_errors={size_mismatch} hash_errors={hash_mismatch} mfa_key_errors={invalid_mfa} av_required={int(av_required)} scanner_missing={int(bool(scanner_missing))} active_admins={admins} free_bytes={free}")
+    if check!="ok" or missing or size_mismatch or hash_mismatch or invalid_mfa or scanner_missing or admins<1 or free<16*1024**2:
         raise SystemExit(2)
 
 def cli():

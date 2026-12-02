@@ -47,6 +47,7 @@ ensure_config OT_TRUST_PROXY 0
 ensure_config OT_TRUSTED_HOSTS ""
 ensure_config OT_BACKUP_KEEP 7
 ensure_config OT_WORKERS 2
+ensure_config OT_MFA_KEY "$(openssl rand -hex 48)"
 ensure_config OT_AV_REQUIRED 0
 ensure_config OT_CHECK_HASH 0
 chown root:root "$CONFIG"

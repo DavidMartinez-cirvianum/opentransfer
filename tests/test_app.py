@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
+            for table in ("mfa_enrollments","recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -101,7 +101,7 @@ class Tests(unittest.TestCase):
     def test_security_headers_and_health_version(self):
         r=self.c.get("/healthz")
         self.assertEqual(r.status_code,200)
-        self.assertEqual(r.json["version"],"1.0.0-rc.1")
+        self.assertEqual(r.json["version"],"1.0.0-rc.2")
         login=self.c.get("/login")
         self.assertIn("Content-Security-Policy",login.headers)
         self.assertEqual(login.headers["X-Frame-Options"],"DENY")
@@ -163,7 +163,8 @@ class Tests(unittest.TestCase):
         self.assertIn(b"<svg",qr.data)
         self.assertEqual(qr.mimetype,"image/svg+xml")
         self.assertEqual(qr.headers["Cache-Control"],"no-store")
-        with alice.session_transaction() as sess:sess["enroll_at"]=0
+        with connect() as db:
+            db.execute("UPDATE mfa_enrollments SET expires=0 WHERE user_id=(SELECT id FROM users WHERE username='alice')")
         self.assertEqual(alice.get("/account/mfa/qr.svg").status_code,404)
 
     def test_file_acl_and_inherited_folder_permissions(self):
@@ -216,6 +217,26 @@ class Tests(unittest.TestCase):
             with patch("app.shutil.which",return_value=None):
                 response=self.post(alice,"/upload",{"file":(io.BytesIO(b"anything"),"other.txt")})
                 self.assertEqual(response.status_code,503)
+
+    def test_mfa_enrollment_encrypted_at_rest(self):
+        import pyotp
+        from app import reveal_totp
+        alice=self.login("alice")
+        self.assertEqual(self.post(alice,"/account",{"action":"mfa_start","current":"test-password-123"},"/account").status_code,302)
+        with connect() as db:
+            pending=db.execute("SELECT secret FROM mfa_enrollments").fetchone()["secret"]
+        self.assertTrue(pending.startswith("fernet:"))
+        plain=reveal_totp(pending)
+        self.assertTrue(plain and plain!=pending)
+        self.assertNotIn(plain.encode(),alice.get_cookie("session").value.encode())
+        code=pyotp.TOTP(plain).now()
+        response=self.post(alice,"/account",{"action":"mfa_enable","code":code,"current":"test-password-123"},"/account")
+        self.assertEqual(response.status_code,200)
+        with connect() as db:
+            saved=db.execute("SELECT totp FROM users WHERE username='alice'").fetchone()["totp"]
+            self.assertTrue(saved.startswith("fernet:"))
+            self.assertEqual(reveal_totp(saved),plain)
+            self.assertIsNone(db.execute("SELECT 1 FROM mfa_enrollments").fetchone())
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)
