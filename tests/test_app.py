@@ -12,7 +12,7 @@ from app import app, connect, generate_password_hash
 class Tests(unittest.TestCase):
     def setUp(self):
         with connect() as db:
-            for table in ("recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings"):
+            for table in ("recovery_codes","requests","folders","direct_grants","links","grants","members","files","groups","users","audit","sessions","attempts","site_settings","file_acl","group_file_acl","folder_acl","group_folder_acl"):
                 db.execute("DELETE FROM "+table)
             for name,role in (("admin","admin"),("alice","user"),("bob","user")):
                 db.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(name,generate_password_hash("test-password-123"),role))
@@ -165,6 +165,28 @@ class Tests(unittest.TestCase):
         self.assertEqual(qr.headers["Cache-Control"],"no-store")
         with alice.session_transaction() as sess:sess["enroll_at"]=0
         self.assertEqual(alice.get("/account/mfa/qr.svg").status_code,404)
+
+    def test_file_acl_and_inherited_folder_permissions(self):
+        alice=self.login("alice")
+        bob=self.login("bob")
+        admin=self.login("admin")
+        fid=self.upload(alice)
+        p="/files/"+fid
+        self.assertEqual(self.post(bob,p,{"action":"rename","name":"wrong.txt","folder":"Work"}).status_code,403)
+        self.assertEqual(self.post(alice,"/folders/permissions",{"folder":"Work","action":"grant","subject":"user","subject_id":"3","role":"editor"},"/folders/permissions?folder=Work").status_code,302)
+        self.assertEqual(bob.get(p+"/download").data,b"hello world")
+        self.assertEqual(self.post(bob,p,{"action":"rename","name":"new.txt","folder":"Else"},p).status_code,403)
+        self.assertEqual(self.post(bob,p,{"action":"rename","name":"new.txt","folder":"Work"},p).status_code,302)
+        self.assertEqual(self.post(bob,p,{"action":"trash"},p).status_code,403)
+        self.assertEqual(self.post(bob,p,{"action":"share","days":"1"},p).status_code,403)
+        self.assertEqual(self.post(alice,p,{"action":"set_file_role","subject":"user","subject_id":"3","role":"manager"},p).status_code,302)
+        self.assertEqual(self.post(bob,p,{"action":"share","days":"1","limit":"0"},p).status_code,302)
+        self.assertEqual(self.post(alice,p,{"action":"remove_file_role","subject":"user","subject_id":"3"},p).status_code,302)
+        # Editor grant from the folder remains; no privilege escalation through revocation.
+        self.assertEqual(self.post(bob,p,{"action":"trash"},p).status_code,403)
+        self.assertEqual(self.post(alice,"/folders/permissions",{"folder":"Work","action":"revoke","subject":"user","subject_id":"3"},"/folders/permissions?folder=Work").status_code,302)
+        self.assertEqual(bob.get(p+"/download").status_code,403)
+        self.assertEqual(admin.get(p+"/download").data,b"hello world")
 
     def test_health(self):
         self.assertEqual(self.c.get("/healthz").status_code,200)

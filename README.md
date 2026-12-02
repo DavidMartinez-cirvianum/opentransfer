@@ -118,3 +118,7 @@ Nueva experiencia de navegación, inspirada en los principios de diseño de herr
 Tema claro y oscuro configurable por usuario en el navegador (localStorage). La aplicación no incorpora JavaScript remoto. La interfaz oculta acciones deshabilitadas cuando es posible; la autorización real se valida siempre en el backend.
 
 La opción de acceso a archivos ajenos también se aplica a la papelera. Los permisos revocados se pueden quitar aunque la creación de nuevas comparticiones esté desactivada.
+
+## ACL de archivos y carpetas (v1)
+
+Los permisos por archivo y carpeta son **Lector** (visualizar/descargar), **Editor** (además renombrar) y **Gestor** (además compartir/eliminar). Los permisos de carpetas se heredan a las subcarpetas, con opción de compartir con usuarios o grupos desde `/folders/permissions?folder=...`. La autorización se comprueba en el backend para descargas, cambios, eliminaciones y enlaces. El propietario conserva control total; un administrador tiene acceso a documentos ajenos solo si está permitido por la política de la instancia. Los permisos legados de 0.6 siguen dando acceso de lectura para conservar compatibilidad.

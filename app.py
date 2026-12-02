@@ -111,6 +111,34 @@ CREATE TABLE IF NOT EXISTS recovery_codes (
  code_hash TEXT NOT NULL, created INTEGER NOT NULL,
  PRIMARY KEY(user_id,code_hash)
 );
+CREATE TABLE IF NOT EXISTS file_acl (
+ file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ role TEXT NOT NULL CHECK(role IN ('viewer','editor','manager')),
+ PRIMARY KEY(file_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS group_file_acl (
+ file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+ group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+ role TEXT NOT NULL CHECK(role IN ('viewer','editor','manager')),
+ PRIMARY KEY(file_id,group_id)
+);
+CREATE TABLE IF NOT EXISTS folder_acl (
+ owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ path TEXT NOT NULL,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ role TEXT NOT NULL CHECK(role IN ('viewer','editor','manager')),
+ PRIMARY KEY(owner,path,user_id)
+);
+CREATE TABLE IF NOT EXISTS group_folder_acl (
+ owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ path TEXT NOT NULL,
+ group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+ role TEXT NOT NULL CHECK(role IN ('viewer','editor','manager')),
+ PRIMARY KEY(owner,path,group_id)
+);
+CREATE INDEX IF NOT EXISTS folder_acl_users ON folder_acl(user_id);
+CREATE INDEX IF NOT EXISTS folder_acl_groups ON group_folder_acl(group_id);
 CREATE TABLE IF NOT EXISTS site_settings (key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
  scope TEXT NOT NULL, bucket INTEGER NOT NULL, count INTEGER NOT NULL,
@@ -434,13 +462,29 @@ def home():
         return redirect(url_for("login"))
     uid = g.user["id"]
     rows = db().execute("""
-        SELECT DISTINCT f.*,u.username AS owner_name FROM files f JOIN users u ON u.id=f.owner
-        WHERE NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
-        AND (f.owner=? OR (?=1 AND ?='admin') OR (?=1 AND EXISTS (
-          SELECT 1 FROM grants a JOIN members m ON m.group_id=a.group_id
-          WHERE a.file_id=f.id AND m.user_id=?)) OR (?=1 AND EXISTS (
-          SELECT 1 FROM direct_grants d WHERE d.file_id=f.id AND d.user_id=?))) ORDER BY f.created DESC
-    """,(uid,int(policy("admin_file_access")),g.user["role"],int(policy("allow_group_sharing")),uid,int(policy("allow_direct_sharing")),uid)).fetchall()
+       SELECT DISTINCT f.*,u.username AS owner_name FROM files f JOIN users u ON u.id=f.owner
+       WHERE NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
+       AND (
+         f.owner=? OR (?=1 AND ?='admin')
+         OR (?=1 AND (
+              EXISTS (SELECT 1 FROM direct_grants d WHERE d.file_id=f.id AND d.user_id=?)
+           OR EXISTS (SELECT 1 FROM file_acl a WHERE a.file_id=f.id AND a.user_id=?)
+           OR EXISTS (SELECT 1 FROM folder_acl a WHERE a.owner=f.owner AND a.user_id=?
+                 AND (f.folder=a.path OR substr(f.folder,1,length(a.path)+1)=a.path||'/'))
+         ))
+         OR (?=1 AND (
+              EXISTS (SELECT 1 FROM grants a JOIN members m ON m.group_id=a.group_id
+                      WHERE a.file_id=f.id AND m.user_id=?)
+           OR EXISTS (SELECT 1 FROM group_file_acl a JOIN members m ON m.group_id=a.group_id
+                      WHERE a.file_id=f.id AND m.user_id=?)
+           OR EXISTS (SELECT 1 FROM group_folder_acl a JOIN members m ON m.group_id=a.group_id
+                      WHERE a.owner=f.owner AND m.user_id=?
+                      AND (f.folder=a.path OR substr(f.folder,1,length(a.path)+1)=a.path||'/'))
+         ))
+       ) ORDER BY f.created DESC
+    """,(uid,int(policy("admin_file_access")),g.user["role"],
+         int(policy("allow_direct_sharing")),uid,uid,uid,
+         int(policy("allow_group_sharing")),uid,uid,uid)).fetchall()
     used = db().execute("SELECT COALESCE(SUM(size),0) FROM files WHERE owner=?", (uid,)).fetchone()[0]
     query = request.args.get("q","")[:200].casefold()
     view = request.args.get("view","all")
@@ -464,19 +508,57 @@ def home():
     p=integer(request.args.get("p","1"),1,1000000)
     return render_template("page.html",page="home",files=rows[(p-1)*50:p*50],used=used,query=query,view=view,folder=folder,folders=folders,favorites=favorites,sort=sort,p=p,total=total)
 
+
+FILE_ROLES = {"none":0,"viewer":1,"editor":2,"manager":3,"owner":4}
+OP_LEVEL = {"view":1,"download":1,"edit":2,"share":3,"delete":3}
+
+def file_role(row):
+    """Effective role: owner/admin override > strongest explicit file or inherited folder grant.
+    Legacy direct/grants are read-only. Policies can disable grants without deleting them."""
+    auth()
+    uid=g.user["id"]
+    if row["owner"]==uid or (g.user["role"]=="admin" and policy("admin_file_access")):
+        return "owner"
+    roles=[]
+    conn=db()
+    if policy("allow_direct_sharing"):
+        roles += [r[0] for r in conn.execute(
+            "SELECT role FROM file_acl WHERE file_id=? AND user_id=?",(row["id"],uid))]
+        roles += [r[0] for r in conn.execute(
+            """SELECT role FROM folder_acl WHERE owner=? AND user_id=?
+               AND (?=path OR substr(?,1,length(path)+1)=path||'/')""",
+            (row["owner"],uid,row["folder"],row["folder"]))]
+        if conn.execute("SELECT 1 FROM direct_grants WHERE file_id=? AND user_id=?",(row["id"],uid)).fetchone():
+            roles.append("viewer")
+    if policy("allow_group_sharing"):
+        roles += [r[0] for r in conn.execute(
+            "SELECT a.role FROM group_file_acl a JOIN members m ON m.group_id=a.group_id WHERE a.file_id=? AND m.user_id=?",
+            (row["id"],uid))]
+        roles += [r[0] for r in conn.execute(
+            """SELECT a.role FROM group_folder_acl a JOIN members m ON m.group_id=a.group_id
+               WHERE a.owner=? AND m.user_id=?
+               AND (?=a.path OR substr(?,1,length(a.path)+1)=a.path||'/')""",
+            (row["owner"],uid,row["folder"],row["folder"]))]
+        if conn.execute("SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id WHERE a.file_id=? AND m.user_id=?",
+                        (row["id"],uid)).fetchone():
+            roles.append("viewer")
+    return max(roles,key=lambda x:FILE_ROLES[x]) if roles else "none"
+
+def require_file(row,action):
+    if FILE_ROLES[file_role(row)] < OP_LEVEL[action]:
+        abort(403,"No tienes permisos para esta operación.")
+
 def get_file(fid, manage=False):
     auth()
-    row = db().execute("SELECT * FROM files WHERE id=? AND NOT EXISTS (SELECT 1 FROM trash WHERE file_id=files.id)", (fid,)).fetchone()
+    row = db().execute("SELECT * FROM files WHERE id=? AND NOT EXISTS (SELECT 1 FROM trash WHERE file_id=files.id)",(fid,)).fetchone()
     if not row:
         abort(404)
-    if row["owner"] == g.user["id"] or (g.user["role"] == "admin" and policy("admin_file_access")):
-        return row
-    if not manage and db().execute("""SELECT 1 FROM grants a JOIN members m ON a.group_id=m.group_id
-        WHERE a.file_id=? AND m.user_id=? AND ?=1
-        UNION SELECT 1 FROM direct_grants WHERE file_id=? AND user_id=? AND ?=1""",
-        (fid,g.user["id"],int(policy("allow_group_sharing")),fid,g.user["id"],int(policy("allow_direct_sharing")))).fetchone():
-        return row
-    abort(403)
+    if manage:
+        if FILE_ROLES[file_role(row)]<FILE_ROLES["editor"]:
+            abort(403)
+    else:
+        require_file(row,"view")
+    return row
 
 def save_uploads(owner, folder, uploads, request_token=None):
     gate("allow_file_requests" if request_token else "allow_uploads")
@@ -544,6 +626,55 @@ def upload():
     flash(f"{count} archivo(s) subido(s).")
     return redirect(url_for("home"))
 
+@app.route("/folders/permissions",methods=["GET","POST"])
+def folder_permissions():
+    auth()
+    folder=folder_valid(request.values.get("folder",""))
+    if not folder:
+        abort(400,"Selecciona una carpeta válida.")
+    # Only the folder owner can change inherited ACLs.
+    owner=g.user["id"]
+    conn=db()
+    present=conn.execute("""SELECT 1 FROM folders WHERE owner=? AND path=?
+       UNION SELECT 1 FROM files WHERE owner=? AND (folder=? OR substr(folder,1,length(?)+1)=?||'/')
+       LIMIT 1""",(owner,folder,owner,folder,folder,folder)).fetchone()
+    if not present:
+        abort(404,"Carpeta no encontrada o no te pertenece.")
+    if request.method=="POST":
+        rate("folder_acl",30)
+        action=request.form.get("action")
+        subject=request.form.get("subject")
+        sid=integer(request.form.get("subject_id"),1,2**31-1)
+        role=request.form.get("role","viewer")
+        if action not in ("grant","revoke") or subject not in ("user","group"):
+            abort(400)
+        if action=="grant" and role not in ("viewer","editor","manager"):
+            abort(400)
+        if subject=="user" and sid==owner:
+            abort(400)
+        if action=="grant":
+            gate("allow_direct_sharing" if subject=="user" else "allow_group_sharing")
+        table="folder_acl" if subject=="user" else "group_folder_acl"
+        idcol="user_id" if subject=="user" else "group_id"
+        origin="users" if subject=="user" else "groups"
+        with tx() as conn:
+            if not conn.execute(f"SELECT 1 FROM {origin} WHERE id=?"+(" AND enabled=1" if subject=="user" else ""),(sid,)).fetchone():
+                abort(404)
+            if action=="revoke":
+                conn.execute(f"DELETE FROM {table} WHERE owner=? AND path=? AND {idcol}=?",(owner,folder,sid))
+            else:
+                conn.execute(f"INSERT INTO {table}(owner,path,{idcol},role) VALUES(?,?,?,?) ON CONFLICT(owner,path,{idcol}) DO UPDATE SET role=excluded.role",(owner,folder,sid,role))
+            audit("folder_acl_"+action,f"{folder}:{subject}:{sid}")
+        return redirect(url_for("folder_permissions",folder=folder))
+    people=conn.execute("SELECT id,username FROM users WHERE enabled=1 AND id!=? ORDER BY username",(owner,)).fetchall()
+    groups=conn.execute("SELECT id,name FROM groups ORDER BY name").fetchall()
+    acl=conn.execute("""SELECT a.user_id AS subject_id,'user' AS subject_type,u.username AS name,a.role
+        FROM folder_acl a JOIN users u ON a.user_id=u.id WHERE a.owner=? AND a.path=?
+        UNION ALL
+        SELECT a.group_id,'group',g.name,a.role FROM group_folder_acl a JOIN groups g ON a.group_id=g.id WHERE a.owner=? AND a.path=?
+        ORDER BY subject_type,name""",(owner,folder,owner,folder)).fetchall()
+    return render_template("page.html",page="folder_perms",folder=folder,people=people,groups=groups,folder_roles=acl)
+
 @app.post("/folders")
 def folder_create():
     auth()
@@ -569,6 +700,8 @@ def folder_delete():
             abort(409,"La carpeta contiene subcarpetas")
         if conn.execute("SELECT 1 FROM requests WHERE owner=? AND folder=? AND expires>?",(uid,folder,int(time.time()))).fetchone():
             abort(409,"Hay solicitudes de archivos activas para esta carpeta")
+        if conn.execute("SELECT 1 FROM folder_acl WHERE owner=? AND path=? UNION SELECT 1 FROM group_folder_acl WHERE owner=? AND path=?",(uid,folder,uid,folder)).fetchone():
+            abort(409,"Revoca los permisos compartidos antes de eliminar la carpeta")
         conn.execute("DELETE FROM folders WHERE owner=? AND path=?",(uid,folder))
         audit("folder_removed",folder)
     return redirect(url_for("home"))
@@ -729,9 +862,17 @@ def manage(fid):
     row = get_file(fid, True)
     if request.method == "POST":
         action = request.form.get("action")
+        if action in ("rename",):
+            require_file(row,"edit")
+        elif action in ("trash","delete"):
+            require_file(row,"delete")
+        elif action in ("grant_user","ungrant_user","grant","ungrant","share","revoke","set_file_role","remove_file_role"):
+            require_file(row,"share")
         if action == "rename":
             name = name_valid(request.form.get("name",""))
             folder = folder_valid(request.form.get("folder",""))
+            if folder != row["folder"] and file_role(row)!="owner":
+                abort(403,"No puedes mover un archivo fuera del área que te han compartido.")
             with tx() as conn:
                 conn.execute("UPDATE files SET name=?,folder=? WHERE id=?", (name,folder,fid))
                 audit("file_edited",fid)
@@ -749,6 +890,29 @@ def manage(fid):
                 audit("file_deleted",fid)
             (FILES/fid).unlink(missing_ok=True)
             return redirect(url_for("home"))
+        elif action in ("set_file_role","remove_file_role"):
+            subject=request.form.get("subject")
+            sid=integer(request.form.get("subject_id"),1,2**31-1)
+            role=request.form.get("role","viewer")
+            if subject not in ("user","group") or (action=="set_file_role" and role not in ("viewer","editor","manager")):
+                abort(400)
+            if subject=="user" and sid==row["owner"]:
+                abort(400,"El propietario ya tiene todos los permisos.")
+            if action=="set_file_role":
+                gate("allow_direct_sharing" if subject=="user" else "allow_group_sharing")
+            table="file_acl" if subject=="user" else "group_file_acl"
+            idcol="user_id" if subject=="user" else "group_id"
+            origin="users" if subject=="user" else "groups"
+            with tx() as conn:
+                if not conn.execute(f"SELECT 1 FROM {origin} WHERE id=?"+(" AND enabled=1" if subject=="user" else ""),(sid,)).fetchone():
+                    abort(404)
+                if action=="remove_file_role":
+                    conn.execute(f"DELETE FROM {table} WHERE file_id=? AND {idcol}=?",(fid,sid))
+                    conn.execute(f"DELETE FROM {'direct_grants' if subject=='user' else 'grants'} WHERE file_id=? AND {idcol}=?",(fid,sid))
+                else:
+                    conn.execute(f"INSERT INTO {table}(file_id,{idcol},role) VALUES(?,?,?) ON CONFLICT(file_id,{idcol}) DO UPDATE SET role=excluded.role",(fid,sid,role))
+                    conn.execute(f"DELETE FROM {'direct_grants' if subject=='user' else 'grants'} WHERE file_id=? AND {idcol}=?",(fid,sid))
+                audit(action,f"{fid}:{subject}:{sid}:{role if action=='set_file_role' else 'revoke'}")
         elif action in ("grant_user","ungrant_user"):
             if action=="grant_user":
                 gate("allow_direct_sharing")
@@ -798,7 +962,12 @@ def manage(fid):
     links = db().execute("SELECT * FROM links WHERE file_id=?", (fid,)).fetchall()
     recipients=db().execute("SELECT id,username FROM users WHERE enabled=1 AND id!=? ORDER BY username",(row["owner"],)).fetchall()
     direct={r[0] for r in db().execute("SELECT user_id FROM direct_grants WHERE file_id=?",(fid,))}
-    return render_template("page.html",page="manage",file=row,groups=groups,grants=grants,links=links,recipients=recipients,direct=direct)
+    roles_file=db().execute("""SELECT a.user_id AS subject_id,'user' AS subject_type,u.username AS name,a.role
+            FROM file_acl a JOIN users u ON a.user_id=u.id WHERE a.file_id=?
+            UNION ALL
+            SELECT a.group_id,'group',g.name,a.role FROM group_file_acl a JOIN groups g ON a.group_id=g.id WHERE a.file_id=?
+            ORDER BY subject_type,name""",(fid,fid)).fetchall()
+    return render_template("page.html",page="manage",file=row,groups=groups,grants=grants,links=links,recipients=recipients,direct=direct,roles_file=roles_file,can_share=FILE_ROLES[file_role(row)]>=3,can_delete=FILE_ROLES[file_role(row)]>=3,can_move=file_role(row)=="owner")
 
 @app.route("/s/<token>",methods=["GET","POST"])
 def shared(token):

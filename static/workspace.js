@@ -23,7 +23,25 @@
   $$("[data-confirm]").forEach(button=>button.addEventListener("click",event=>{
     if(!window.confirm(button.dataset.confirm||"¿Confirmar acción?"))event.preventDefault();
   }));
-  $$("[data-copy]").forEach(button=>button.addEventListener("click",async()=>{
+  // Keep the intended subject ID aligned with user/group selection.
+  $('form:has([data-subject-select])').forEach(form=>{
+    const subject=$('select[name="subject"]',form);
+    const user=$('[data-subject-select="user"]',form);
+    const group=$('[data-subject-select="group"]',form);
+    if(!subject || !user || !group)return;
+    const sync=()=>{
+      const useGroup=subject.value==="group";
+      user.disabled=useGroup;
+      user.name=useGroup?"":"subject_id";
+      group.disabled=!useGroup;
+      group.name=useGroup?"subject_id":"";
+      user.closest("label").hidden=useGroup;
+      group.closest("label").hidden=!useGroup;
+    };
+    subject.addEventListener("change",sync);
+    sync();
+  });
+  $("[data-copy]").forEach(button=>button.addEventListener("click",async()=>{
     const url=new URL(button.dataset.copy,window.location.origin).href;
     try{await navigator.clipboard.writeText(url);button.textContent="Copiado";}catch{window.prompt("Copia este enlace:",url);}
   }));
